@@ -119,24 +119,29 @@ def list_files(base: Path, exts: tuple[str, ...] | None = None) -> list[dict]:
     if not base.is_dir():
         return []
     out = []
-    for p in sorted(base.rglob("*")):
-        if not p.is_file():
-            continue
-        if exts and p.suffix.lower() not in exts:
-            continue
-        try:
-            st = p.stat()
-            out.append({
-                "name": p.name,
-                "stem": p.stem,
-                "rel": str(p.relative_to(base)).replace("\\", "/"),
-                "path": str(p.resolve()),
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-                "ext": p.suffix.lower(),
-            })
-        except OSError:
-            continue
+    skip_dirs = {".versions", "_versions", "_raw", "__pycache__", ".git"}
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
+        for fn in sorted(files):
+            lower = fn.lower()
+            if fn.startswith(".") or ".prev." in lower or ".__cand_" in lower:
+                continue
+            p = Path(root) / fn
+            if exts and p.suffix.lower() not in exts:
+                continue
+            try:
+                st = p.stat()
+                out.append({
+                    "name": p.name,
+                    "stem": p.stem,
+                    "rel": str(p.relative_to(base)).replace("\\", "/"),
+                    "path": str(p.resolve()),
+                    "size": st.st_size,
+                    "mtime": st.st_mtime,
+                    "ext": p.suffix.lower(),
+                })
+            except OSError:
+                continue
     return out
 
 

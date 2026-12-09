@@ -383,10 +383,30 @@ struct AssetVersionItem {
     is_active: bool,
 }
 
+fn is_version_internal_path(p: &Path) -> bool {
+    p.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s == ".versions" || s == "_versions"
+    })
+}
+
+/// 将版本库存放在独立的 `01_assets/_versions/<类别>__<资产名>/` 中，彻底脱离 images/scenes|characters|props 与 refined 扫描目录
 fn asset_versions_dir(file_path: &Path) -> Option<PathBuf> {
+    if is_version_internal_path(file_path) {
+        return None;
+    }
     let parent = file_path.parent()?;
     let stem = file_path.file_stem()?.to_str()?;
-    Some(parent.join(".versions").join(stem))
+    let cat = parent.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    // 向上查找 01_assets 根目录，把 _versions 放在 01_assets/_versions/ 下
+    let mut cur = Some(parent);
+    while let Some(d) = cur {
+        if d.file_name().and_then(|s| s.to_str()) == Some("01_assets") {
+            return Some(d.join("_versions").join(format!("{cat}__{stem}")));
+        }
+        cur = d.parent();
+    }
+    Some(parent.join("_versions").join(stem))
 }
 
 fn parse_version_num(name: &str) -> Option<u32> {
@@ -465,17 +485,53 @@ fn archive_into_versions(file_path: &Path, src_path: &Path, set_active: bool) ->
     None
 }
 
+/// 纯只读查询版本列表：严禁在查询时创建任何目录或复制文件，彻底杜绝触发文件监听循环！
 #[tauri::command]
 fn list_asset_versions(file_path: String) -> Result<Vec<AssetVersionItem>, String> {
     let target = PathBuf::from(&file_path);
-    let Some(vdir) = ensure_asset_versions_bootstrapped(&target) else {
+    if is_version_internal_path(&target) {
+        return Ok(Vec::new());
+    }
+    let Some(vdir) = asset_versions_dir(&target) else {
         return Ok(Vec::new());
     };
+    let files = if vdir.is_dir() {
+        list_version_files_sorted(&vdir)
+    } else {
+        Vec::new()
+    };
+
+    // 尚未产生历史版本时：零磁盘写入，直接内存返回当前正式图作为 v1
+    if files.is_empty() {
+        if !target.is_file() {
+            return Ok(Vec::new());
+        }
+        let meta = fs::metadata(&target).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fname = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("v01.png")
+            .to_string();
+        return Ok(vec![AssetVersionItem {
+            version_name: fname,
+            label: "v1".to_string(),
+            path: target.to_string_lossy().to_string(),
+            size,
+            mtime,
+            is_active: true,
+        }]);
+    }
+
     let active_name = fs::read_to_string(vdir.join("active.txt"))
         .unwrap_or_default()
         .trim()
         .to_string();
-    let files = list_version_files_sorted(&vdir);
     let last_idx = files.last().map(|(n, _)| *n);
     let mut out = Vec::new();
     for (num, p) in files {
@@ -787,8 +843,11 @@ fn watch_project(
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                // 过滤纯访问事件，并做 400ms 防抖
+                // 过滤纯访问事件以及版本库目录内部变动，并做 400ms 防抖
                 if event.kind.is_access() {
+                    return;
+                }
+                if !event.paths.is_empty() && event.paths.iter().all(|p| is_version_internal_path(p)) {
                     return;
                 }
                 if let Ok(mut last) = last_emit.lock() {

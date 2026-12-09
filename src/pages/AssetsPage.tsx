@@ -53,6 +53,14 @@ interface SubmittedTask {
   modeTag: string;
 }
 
+function isCleanTopAsset(f: FileItem): boolean {
+  const rel = (f.rel || "").replace(/\\/g, "/");
+  if (!rel || rel.includes("/")) return false;
+  const lower = f.name.toLowerCase();
+  if (f.name.startsWith(".") || lower.includes(".prev.") || lower.includes(".__cand_")) return false;
+  return !f.stem.toLowerCase().endsWith(".prev");
+}
+
 function formatShortTime(mtimeSec?: number): string {
   if (!mtimeSec || mtimeSec <= 0) return "";
   const d = new Date(mtimeSec * 1000);
@@ -111,7 +119,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
       );
 
     const sortedRefined = [...snapshot.files.refined]
-      .filter((f) => !f.stem.toLowerCase().endsWith(".prev"))
+      .filter(isCleanTopAsset)
       .sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
     for (const f of sortedRefined) {
       const lower = f.name.toLowerCase();
@@ -590,17 +598,17 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           {[
             {
               id: "characters",
-              label: `角色与精修对照 (${snapshot.files.characters.filter((c) => !c.stem.toLowerCase().endsWith(".prev")).length})`,
+              label: `角色与精修对照 (${snapshot.files.characters.filter(isCleanTopAsset).length})`,
               icon: <Users className="w-3.5 h-3.5" />,
             },
             {
               id: "scenes",
-              label: `场景空景 (${snapshot.files.scenes.filter((s) => !s.stem.toLowerCase().endsWith(".prev")).length})`,
+              label: `场景空景 (${snapshot.files.scenes.filter(isCleanTopAsset).length})`,
               icon: <ImageIcon className="w-3.5 h-3.5" />,
             },
             {
               id: "props",
-              label: `核心道具 (${snapshot.files.props.filter((p) => !p.stem.toLowerCase().endsWith(".prev")).length})`,
+              label: `核心道具 (${snapshot.files.props.filter(isCleanTopAsset).length})`,
               icon: <Package className="w-3.5 h-3.5" />,
             },
             {
@@ -652,7 +660,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 <EmptyHint text="暂无角色定妆成图。你可以在右侧编辑提示词直接发往即梦生图，或点击上方「导入本地成图」。" />
               ) : (
                 snapshot.files.characters
-                  .filter((c) => !c.stem.toLowerCase().endsWith(".prev"))
+                  .filter(isCleanTopAsset)
                   .map((charImg) => {
                     const ref = refinedMap[charImg.stem];
                     const boardJobId = `${charImg.stem}.board`;
@@ -835,7 +843,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
           {subTab === "scenes" && (
             <MediaGrid
-              items={snapshot.files.scenes.filter((f) => !f.stem.toLowerCase().endsWith(".prev"))}
+              items={snapshot.files.scenes.filter(isCleanTopAsset)}
               selectedId={selectedPromptId}
               versionBump={versionBump}
               emptyText="暂无场景空景图（默认 21:9 电影宽幅）。可在右侧编写提示词后直接发往即梦出图，或导入本地成图。"
@@ -850,7 +858,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
           {subTab === "props" && (
             <MediaGrid
-              items={snapshot.files.props.filter((f) => !f.stem.toLowerCase().endsWith(".prev"))}
+              items={snapshot.files.props.filter(isCleanTopAsset)}
               selectedId={selectedPromptId}
               versionBump={versionBump}
               emptyText="暂无核心道具成图（默认 1:1）。"
