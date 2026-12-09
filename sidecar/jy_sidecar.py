@@ -1,0 +1,515 @@
+"""JY Studio Python Sidecar 统一调度入口。
+
+用法：
+  jy_sidecar.py <module> [args...]
+  支持模块：
+    - scan <project_dir>           扫描整个项目目录并输出完整 JSON 快照
+    - list-skills                  查找并返回本机已安装的精鹰流水线 Skills 清单
+    - read-skill <skill_name>      读取指定 Skill 的 SKILL.md 完整内容
+    - state / preflight / media / edit_plan / ai_rough_cut / export_otioz / export_xml /
+      resolve_build / music_conform / sheet_local / bind_refs / checks
+                                   透传调用对应的 jy-aigc-auto-pipeline 脚本
+"""
+from __future__ import annotations
+
+import csv
+import glob
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+# 保证 Windows 控制台与管道统一使用 UTF-8
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+ALLOWED_SCRIPTS = {
+    "state",
+    "preflight",
+    "media",
+    "edit_plan",
+    "ai_rough_cut",
+    "ai_director_cut",
+    "export_otioz",
+    "export_xml",
+    "resolve_build",
+    "music_conform",
+    "sheet_local",
+    "bind_refs",
+    "checks",
+}
+
+SKILL_NAMES = [
+    "jy-aigc-auto-pipeline",
+    "jy-series-assets-pipeline",
+    "jy-assets-prompt",
+    "jy-scene-realism",
+    "jy-character-texture-refine",
+    "jy-director-screenplay",
+    "jy-shortdrama-30s-pipeline-v4",
+    "jy-ai-music-for-suno-prompt",
+    "dreamina-canvas-cli",
+]
+
+
+def resource_root() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
+def scripts_dir() -> Path:
+    # 优先使用内置随包分发的 scripts，保证团队分发的一致性；也支持环境变量覆盖
+    override = os.environ.get("JY_PIPELINE_SCRIPTS_DIR")
+    if override and Path(override).is_dir():
+        return Path(override)
+    bundled = resource_root() / "pipeline_scripts"
+    if bundled.is_dir():
+        return bundled
+    fallback = Path.home() / ".agents" / "skills" / "jy-aigc-auto-pipeline" / "scripts"
+    return fallback
+
+
+def find_skill_roots() -> list[Path]:
+    home = Path.home()
+    candidates = [
+        home / ".agents" / "skills",
+        home / ".codex" / "skills",
+        home / ".gemini" / "config" / "plugins" / "migrated-settings" / "skills",
+        resource_root() / "bundled_skills",
+    ]
+    return [p for p in candidates if p.is_dir()]
+
+
+def locate_skill(name: str) -> Path | None:
+    for root in find_skill_roots():
+        p = root / name / "SKILL.md"
+        if p.is_file():
+            return p
+    return None
+
+
+def safe_read_json(path: Path):
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def safe_read_text(path: Path, max_bytes: int = 250_000) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        raw = path.read_bytes()
+        if len(raw) > max_bytes:
+            return raw[:max_bytes].decode("utf-8", errors="replace") + "\n\n...（文件较大，已截断预览）"
+        return raw.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def list_files(base: Path, exts: tuple[str, ...] | None = None) -> list[dict]:
+    if not base.is_dir():
+        return []
+    out = []
+    for p in sorted(base.rglob("*")):
+        if not p.is_file():
+            continue
+        if exts and p.suffix.lower() not in exts:
+            continue
+        try:
+            st = p.stat()
+            out.append({
+                "name": p.name,
+                "stem": p.stem,
+                "rel": str(p.relative_to(base)).replace("\\", "/"),
+                "path": str(p.resolve()),
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "ext": p.suffix.lower(),
+            })
+        except OSError:
+            continue
+    return out
+
+
+def parse_csv_sheets(sheets_dir: Path) -> list[dict]:
+    if not sheets_dir.is_dir():
+        return []
+    tables = []
+    for p in sorted(sheets_dir.glob("*.csv")):
+        try:
+            text = p.read_text(encoding="utf-8-sig")
+            reader = csv.DictReader(io.StringIO(text))
+            rows = list(reader)
+            tables.append({
+                "name": p.name,
+                "path": str(p.resolve()),
+                "columns": reader.fieldnames or [],
+                "rows": rows,
+            })
+        except Exception as exc:
+            tables.append({
+                "name": p.name,
+                "path": str(p.resolve()),
+                "columns": [],
+                "rows": [],
+                "error": str(exc),
+            })
+    return tables
+
+
+def cmd_scan(project_dir_str: str) -> int:
+    proj = Path(project_dir_str).resolve()
+    if not proj.is_dir():
+        print(json.dumps({"ok": False, "error": f"项目目录不存在: {proj}"}, ensure_ascii=False))
+        return 1
+
+    state_data = safe_read_json(proj / "state" / "pipeline_state.json")
+    manifest_data = safe_read_json(proj / "state" / "manifest.json")
+    preflight_data = safe_read_json(proj / "state" / "preflight.json")
+    edit_plan_data = safe_read_json(proj / "04_edit" / "edit_plan.json")
+    timeline_actual = safe_read_json(proj / "04_edit" / "timeline_actual.json")
+    cues_data = safe_read_json(proj / "05_music" / "cues.json")
+    conform_report = safe_read_json(proj / "05_music" / "conformed" / "conform_report.json")
+
+    # 最近 80 条日志
+    logs = []
+    log_path = proj / "state" / "log.jsonl"
+    if log_path.is_file():
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-80:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                logs.append(json.loads(line))
+            except Exception:
+                pass
+
+    img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+    vid_exts = (".mp4", ".mov", ".mkv", ".webm")
+    aud_exts = (".mp3", ".wav", ".flac", ".m4a", ".aac")
+
+    # 资产提示词内容索引
+    prompts_map = {}
+    for f in list_files(proj / "01_assets" / "prompts", (".txt", ".md")):
+        prompts_map[f["stem"]] = {
+            **f,
+            "content": safe_read_text(Path(f["path"]), 60_000),
+        }
+
+    # 剧本与导演稿列表
+    scripts_list = list_files(proj / "00_input" / "script", (".md", ".txt", ".docx", ".pdf"))
+    director_list = list_files(proj / "02_director", (".md", ".txt", ".json"))
+    music_prompts = list_files(proj / "05_music" / "prompts", (".txt", ".md"))
+    cue_sheet_md = safe_read_text(proj / "05_music" / "cue_sheet.md")
+    ref_notes_md = safe_read_text(proj / "00_input" / "ref_film" / "ref_notes.md")
+
+    result = {
+        "ok": True,
+        "project_dir": str(proj),
+        "is_initialized": state_data is not None,
+        "state": state_data,
+        "manifest": manifest_data,
+        "preflight": preflight_data,
+        "edit_plan": edit_plan_data,
+        "timeline_actual": timeline_actual,
+        "cues": cues_data,
+        "conform_report": conform_report,
+        "logs": logs,
+        "files": {
+            "scripts": scripts_list,
+            "ref_film": list_files(proj / "00_input" / "ref_film"),
+            "ref_notes": ref_notes_md,
+            "sheets": parse_csv_sheets(proj / "01_assets" / "sheets"),
+            "asset_prompts": prompts_map,
+            "scenes": list_files(proj / "01_assets" / "images" / "scenes", img_exts),
+            "characters": list_files(proj / "01_assets" / "images" / "characters", img_exts),
+            "props": list_files(proj / "01_assets" / "images" / "props", img_exts),
+            "refined": list_files(proj / "01_assets" / "refined", img_exts),
+            "review": list_files(proj / "01_assets" / "review", img_exts),
+            "director": director_list,
+            "video_prompts": list_files(proj / "03_video" / "prompts", (".txt", ".md")),
+            "video_work": list_files(proj / "03_video" / "work"),
+            "samples": list_files(proj / "03_video" / "samples", vid_exts),
+            "finals": list_files(proj / "03_video" / "finals", vid_exts),
+            "qc": list_files(proj / "03_video" / "qc", img_exts + (".json",)),
+            "posmap": list_files(proj / "03_video" / "posmap", img_exts),
+            "edit_exports": list_files(proj / "04_edit", (".otioz", ".xml", ".fcpxml", ".json")),
+            "renders": list_files(proj / "04_edit" / "renders", vid_exts),
+            "music_prompts": music_prompts,
+            "music_inbox": list_files(proj / "05_music" / "inbox", aud_exts),
+            "music_conformed": list_files(proj / "05_music" / "conformed", aud_exts),
+            "cue_sheet": cue_sheet_md,
+        },
+    }
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def cmd_list_skills() -> int:
+    items = []
+    for name in SKILL_NAMES:
+        p = locate_skill(name)
+        items.append({
+            "name": name,
+            "found": p is not None,
+            "path": str(p) if p else None,
+        })
+    print(json.dumps({"ok": True, "skills": items}, ensure_ascii=False))
+    return 0
+
+
+def cmd_read_skill(name: str) -> int:
+    p = locate_skill(name)
+    if not p:
+        print(json.dumps({"ok": False, "error": f"未找到 Skill: {name}"}, ensure_ascii=False))
+        return 1
+    content = safe_read_text(p, 500_000)
+    print(json.dumps({"ok": True, "name": name, "path": str(p), "content": content}, ensure_ascii=False))
+    return 0
+
+
+def cmd_render_480p(project_dir_str: str) -> int:
+    proj = Path(project_dir_str).resolve()
+    plan_path = proj / "04_edit" / "edit_plan.json"
+    if not plan_path.is_file():
+        print(json.dumps({"ok": False, "error": f"未找到粗剪计划: {plan_path}，请先点击「构建粗剪计划」"}, ensure_ascii=False))
+        return 1
+
+    plan = safe_read_json(plan_path)
+    if not plan or not plan.get("video"):
+        print(json.dumps({"ok": False, "error": "粗剪计划中没有可用的视频片段"}, ensure_ascii=False))
+        return 1
+
+    import shutil
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        try:
+            import imageio_ffmpeg
+            ffmpeg_bin = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"未找到内置 FFmpeg: {exc}"}, ensure_ascii=False))
+            return 1
+
+    videos = plan["video"]
+    # 480p 竖屏目标尺寸（保证偶像素，兼容 H.264）
+    first_w = int(videos[0].get("width") or 480)
+    first_h = int(videos[0].get("height") or 854)
+    target_w = first_w if first_w % 2 == 0 else first_w + 1
+    target_h = first_h if first_h % 2 == 0 else first_h + 1
+    fps_str = str(plan.get("timeline", {}).get("fps") or "24/1")
+
+    # 收集可用的已对轨音乐轨
+    music_tracks = []
+    for m in plan.get("music") or []:
+        mfile = m.get("file")
+        if mfile and Path(mfile).is_file():
+            music_tracks.append(m)
+
+    renders_dir = proj / "04_edit" / "renders"
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    proj_name = str(plan.get("project") or proj.name).strip() or "shortdrama"
+    is_ai_cut = bool(plan.get("ai_cut"))
+    if is_ai_cut:
+        suffix = "480p_AI精剪成片_含配乐" if music_tracks else "480p_AI精剪成片"
+    else:
+        suffix = "480p成片_含配乐" if music_tracks else "480p粗剪成片"
+    out_file = renders_dir / f"{proj_name}_{suffix}.mp4"
+
+    cmd = [ffmpeg_bin, "-y"]
+    filter_parts = []
+    concat_inputs = []
+
+    # 1. 输入每个视频片段并做精确裁剪、统一尺寸帧率（若含 AI 伪特写倍率则同步放大裁切）与立体声 48kHz
+    for idx, clip in enumerate(videos):
+        cpath = clip.get("file", "")
+        if not Path(cpath).is_file():
+            print(json.dumps({"ok": False, "error": f"视频片段文件缺失: {cpath}"}, ensure_ascii=False))
+            return 1
+        src_in = float(clip.get("src_in") or 0.0)
+        src_out = float(clip.get("src_out") or clip.get("duration") or 0.0)
+        dur = max(0.04, src_out - src_in)
+        cmd.extend(["-ss", f"{src_in:.6f}", "-t", f"{dur:.6f}", "-i", cpath])
+
+        zoom_scale = 1.0
+        ct = clip.get("clip_transform")
+        if isinstance(ct, dict) and isinstance(ct.get("scale"), dict):
+            try:
+                zoom_scale = max(1.0, min(1.5, float(ct["scale"].get("x", 1.0))))
+            except Exception:
+                zoom_scale = 1.0
+
+        speed = float(clip.get("speed") or 1.0)
+        speed = max(0.5, min(2.0, speed))
+        pts_expr = f"setpts=(PTS-STARTPTS)/{speed:.4f}" if abs(speed - 1.0) >= 0.01 else "setpts=PTS-STARTPTS"
+
+        if zoom_scale > 1.01:
+            zw = int(round(target_w * zoom_scale))
+            zh = int(round(target_h * zoom_scale))
+            zw = zw if zw % 2 == 0 else zw + 1
+            zh = zh if zh % 2 == 0 else zh + 1
+            v_chain = (
+                f"[{idx}:v]scale={zw}:{zh}:force_original_aspect_ratio=increase,"
+                f"crop={target_w}:{target_h}:(iw-{target_w})/2:(ih-{target_h})*0.42,"
+                f"{pts_expr},fps={fps_str},setsar=1,format=yuv420p[v{idx}]"
+            )
+        else:
+            v_chain = (
+                f"[{idx}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,"
+                f"{pts_expr},fps={fps_str},setsar=1,format=yuv420p[v{idx}]"
+            )
+        filter_parts.append(v_chain)
+        if clip.get("has_audio", True):
+            atempo = f",atempo={speed:.4f}" if abs(speed - 1.0) >= 0.01 else ""
+            filter_parts.append(
+                f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{atempo},"
+                f"asetpts=PTS-STARTPTS[a{idx}]"
+            )
+        else:
+            play_dur = dur / speed
+            filter_parts.append(
+                f"anullsrc=r=48000:cl=stereo,atrim=duration={play_dur:.6f},asetpts=PTS-STARTPTS[a{idx}]"
+            )
+        concat_inputs.append(f"[v{idx}][a{idx}]")
+
+    n_vid = len(videos)
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={n_vid}:v=1:a=1[vout][adiag]")
+
+    # 2. 叠加已对轨配乐 WAV 与 AI SFX 音效 WAV 混音（保留原声响度不衰减）
+    sfx_tracks = [s for s in (plan.get("sfx") or []) if s.get("file") and Path(s["file"]).is_file()]
+    if music_tracks or sfx_tracks:
+        mix_labels = ["[adiag]"]
+        in_idx = n_vid
+        for m_idx, m in enumerate(music_tracks):
+            cmd.extend(["-i", m["file"]])
+            delay_ms = max(0, int(round(float(m.get("record") or 0.0) * 1000.0)))
+            filter_parts.append(
+                f"[{in_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"adelay={delay_ms}|{delay_ms}[m{m_idx}]"
+            )
+            mix_labels.append(f"[m{m_idx}]")
+            in_idx += 1
+        for s_idx, s in enumerate(sfx_tracks):
+            cmd.extend(["-i", s["file"]])
+            delay_ms = max(0, int(round(float(s.get("record") or 0.0) * 1000.0)))
+            svol = max(0.05, min(1.0, float(s.get("volume") or 0.4)))
+            filter_parts.append(
+                f"[{in_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={svol:.3f},adelay={delay_ms}|{delay_ms}[sx{s_idx}]"
+            )
+            mix_labels.append(f"[sx{s_idx}]")
+            in_idx += 1
+        filter_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        audio_map = "[aout]"
+    else:
+        audio_map = "[adiag]"
+
+    cmd.extend([
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        "[vout]",
+        "-map",
+        audio_map,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        str(out_file),
+    ])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0 or not out_file.is_file():
+        print(json.dumps({
+            "ok": False,
+            "error": "FFmpeg 合成 480p 成片失败",
+            "stderr": proc.stderr[-2000:],
+        }, ensure_ascii=False))
+        return 1
+
+    size_bytes = out_file.stat().st_size
+    print(json.dumps({
+        "ok": True,
+        "output": str(out_file),
+        "size": size_bytes,
+        "width": target_w,
+        "height": target_h,
+        "clips": n_vid,
+        "music_tracks": len(music_tracks),
+    }, ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(json.dumps({"ok": False, "error": "缺少命令参数"}, ensure_ascii=False))
+        return 2
+
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+
+    if cmd == "scan":
+        if not rest:
+            print(json.dumps({"ok": False, "error": "缺少项目路径"}, ensure_ascii=False))
+            return 2
+        return cmd_scan(rest[0])
+
+    if cmd == "render-480p":
+        if not rest:
+            print(json.dumps({"ok": False, "error": "缺少项目路径"}, ensure_ascii=False))
+            return 2
+        return cmd_render_480p(rest[0])
+
+    if cmd == "list-skills":
+        return cmd_list_skills()
+
+    if cmd == "read-skill":
+        if not rest:
+            print(json.dumps({"ok": False, "error": "缺少 Skill 名称"}, ensure_ascii=False))
+            return 2
+        return cmd_read_skill(rest[0])
+
+    if cmd in ALLOWED_SCRIPTS:
+        sdir = scripts_dir()
+        script_path = sdir / f"{cmd}.py"
+        if not script_path.is_file():
+            print(json.dumps({"ok": False, "error": f"脚本不存在: {script_path}"}, ensure_ascii=False))
+            return 2
+        sys.path.insert(0, str(sdir))
+        sys.argv = [str(script_path)] + rest
+        try:
+            runpy.run_path(str(script_path), run_name="__main__")
+            return 0
+        except SystemExit as exc:
+            code = exc.code
+            return int(code) if isinstance(code, int) else (0 if code is None else 1)
+
+    print(json.dumps({"ok": False, "error": f"未知命令: {cmd}"}, ensure_ascii=False))
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

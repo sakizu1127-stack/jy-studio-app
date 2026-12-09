@@ -1,0 +1,51 @@
+name: Build JY Studio macOS Apple Silicon (M-Series)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python sidecar dependencies & build macOS jy-sidecar
+        working-directory: jy-studio-app
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyinstaller av pillow numpy imageio-ffmpeg
+          python3 sidecar/build_sidecar.py
+
+      - name: Install npm dependencies & generate macOS .icns
+        working-directory: jy-studio-app
+        run: |
+          npm install
+          npx tauri icon src-tauri/icons/icon.png
+
+      - name: Build macOS Apple Silicon (.dmg & .app)
+        working-directory: jy-studio-app
+        run: |
+          npm run tauri build -- --target aarch64-apple-darwin -c src-tauri/tauri.macos.conf.json
+
+      - name: Upload macOS M-Series DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JY-Studio-macOS-AppleSilicon-arm64
+          path: |
+            jy-studio-app/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            jy-studio-app/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app

@@ -1,0 +1,465 @@
+import React, { useEffect, useState } from "react";
+import {
+  Save,
+  KeyRound,
+  Cpu,
+  DownloadCloud,
+  CheckCircle2,
+  XCircle,
+  ExternalLink,
+  RefreshCw,
+  Wifi,
+  Music,
+  Terminal,
+} from "lucide-react";
+import { SKILL_CN_NAMES, type AiCliStatus, type AppSettings, type CmdResult } from "../types/pipeline";
+import {
+  checkAppUpdate,
+  detectAiClis,
+  launchCliAuthLogin,
+  listSkills,
+  llmChat,
+  openExternalUrl,
+  saveAppSettings,
+} from "../services/tauri";
+
+interface SettingsPageProps {
+  settings: AppSettings;
+  onUpdateSettings: (next: AppSettings) => void;
+  onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
+}
+
+export const SettingsPage: React.FC<SettingsPageProps> = ({
+  settings,
+  onUpdateSettings,
+  onRunDreamina,
+}) => {
+  const [draft, setDraft] = useState<AppSettings>(settings);
+  const [saved, setSaved] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [skills, setSkills] = useState<Array<{ name: string; found: boolean; path: string | null }>>([]);
+  const [cliStatuses, setCliStatuses] = useState<AiCliStatus[]>([]);
+  const [cliNotice, setCliNotice] = useState<string>("");
+  const [updateInfo, setUpdateInfo] = useState<any>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const refreshClis = () => {
+    detectAiClis()
+      .then((list) => setCliStatuses(list))
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    listSkills()
+      .then((res) => {
+        if (res.ok) setSkills(res.skills);
+      })
+      .catch(() => {});
+    refreshClis();
+  }, []);
+
+  const handleSave = async () => {
+    await saveAppSettings(draft);
+    onUpdateSettings(draft);
+    setSaved(true);
+    setTimeout(() => setSaved(false), 1800);
+  };
+
+  const handleTestLlm = async () => {
+    setTestingLlm(true);
+    setLlmTestResult(null);
+    try {
+      await saveAppSettings(draft);
+      onUpdateSettings(draft);
+      const res = await llmChat([{ role: "user", content: "请只回复：连接成功" }], 0);
+      if (res.ok) {
+        setLlmTestResult({ ok: true, text: `接口连通正常（模型 ${res.model} 回复：${res.content.slice(0, 40)}）` });
+      } else {
+        setLlmTestResult({ ok: false, text: res.error || "接口连通失败" });
+      }
+    } catch (err) {
+      setLlmTestResult({ ok: false, text: String(err) });
+    } finally {
+      setTestingLlm(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      await saveAppSettings(draft);
+      onUpdateSettings(draft);
+      const res = await checkAppUpdate();
+      setUpdateInfo(res);
+    } catch (err) {
+      setUpdateInfo({ message: `检查更新失败: ${String(err)}`, has_update: false });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const isCliMode = ["agy_cli", "claude_cli", "codex_cli"].includes(draft.llm_provider || "api");
+
+  const handleLaunchCliLogin = async (prov: string) => {
+    try {
+      const msg = await launchCliAuthLogin(prov, draft.llm_cli_path || undefined);
+      setCliNotice(msg + "（登录完成后点击「重新检测」或「测试连通性」）");
+    } catch (err) {
+      setCliNotice(`打开登录终端失败: ${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="p-6 space-y-6 max-w-4xl mx-auto">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-lg font-bold text-white">系统设置、本地工具链与在线更新</h1>
+          <p className="text-xs text-slate-400 mt-0.5">
+            所有接口密钥与本机路径仅保存在当前系统的用户配置目录中，绝不写入任何短剧项目文件夹。
+          </p>
+        </div>
+        <button
+          onClick={handleSave}
+          className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white flex items-center gap-1.5"
+        >
+          <Save className="w-3.5 h-3.5" /> {saved ? "设置已保存 ✓" : "保存全部设置"}
+        </button>
+      </div>
+
+      {/* AI 引擎配置：官方 OAuth CLI（订阅账号免 API 费） / OpenAI 协议 API Key */}
+      <div className="rounded-2xl bg-[#141822] border border-white/10 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-indigo-400" /> AI 智能引擎配置（官方 OAuth CLI 订阅账号 / API Key 双模式）
+            </h2>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              同时驱动「AI 导演精剪 2.0」与「混合智能引擎」全阶段。推荐直接选官方 OAuth CLI，用你的订阅账号免额外 API 费一键跑完。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={refreshClis}
+              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-300 flex items-center gap-1"
+            >
+              <RefreshCw className="w-3 h-3" /> 重新检测 CLI
+            </button>
+            <button
+              onClick={handleTestLlm}
+              disabled={testingLlm}
+              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5"
+            >
+              <Wifi className="w-3.5 h-3.5 text-cyan-400" /> {testingLlm ? "测试中..." : "测试当前引擎连通性"}
+            </button>
+          </div>
+        </div>
+
+        {/* 4 选 1 引擎模式卡片 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {[
+            {
+              id: "agy_cli",
+              title: "Antigravity CLI (agy)",
+              sub: "官方 OAuth 登录 · 直接读抽帧图与项目文件",
+            },
+            {
+              id: "claude_cli",
+              title: "Claude Code CLI (claude)",
+              sub: "Claude Pro/Max 官方 OAuth 订阅账号直连",
+            },
+            {
+              id: "codex_cli",
+              title: "OpenAI Codex CLI (codex)",
+              sub: "ChatGPT Plus/Pro 官方 OAuth 订阅账号直连",
+            },
+            {
+              id: "api",
+              title: "标准 OpenAI 协议 API Key",
+              sub: "填官方或中转站 Base URL + Key（支持多模态）",
+            },
+          ].map((opt) => {
+            const active = (draft.llm_provider || "api") === opt.id;
+            const status = cliStatuses.find((c) => c.provider === opt.id);
+            return (
+              <div
+                key={opt.id}
+                onClick={() => setDraft({ ...draft, llm_provider: opt.id })}
+                className={`rounded-xl p-3 border cursor-pointer transition space-y-1 ${
+                  active
+                    ? "bg-indigo-500/20 border-indigo-400/60"
+                    : "bg-[#0b0e15] border-white/10 hover:border-white/25"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">{opt.title}</span>
+                  {opt.id === "api" ? (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-slate-300">API Key</span>
+                  ) : status?.installed ? (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                      已检测到本机 CLI
+                    </span>
+                  ) : (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/25">
+                      未检测到
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400">{opt.sub}</div>
+                {status?.path && (
+                  <div className="text-[10px] text-slate-500 font-mono truncate" title={status.path}>
+                    {status.path}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {isCliMode ? (
+          <div className="rounded-xl bg-[#0b0e15] border border-indigo-400/20 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-200 font-medium">
+                当前采用官方 OAuth CLI 模式（免 API Key，走官方客户端本机登录态）
+              </div>
+              <button
+                onClick={() => handleLaunchCliLogin(draft.llm_provider)}
+                className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-xs font-medium text-white flex items-center gap-1.5"
+              >
+                <Terminal className="w-3.5 h-3.5" /> 打开官方 OAuth 登录 / 安装终端
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">指定 CLI 模型名称（留空则使用默认最强模型）</label>
+                <input
+                  value={draft.llm_cli_model || ""}
+                  onChange={(e) => setDraft({ ...draft, llm_cli_model: e.target.value })}
+                  placeholder="留空默认（例如 claude-sonnet-4-5 / o3 / gemini-2.5-pro）"
+                  className="w-full px-3 py-2 rounded-lg bg-[#111520] border border-white/15 text-xs font-mono text-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">自定义 CLI 路径（留空则自动探测）</label>
+                <input
+                  value={draft.llm_cli_path || ""}
+                  onChange={(e) => setDraft({ ...draft, llm_cli_path: e.target.value })}
+                  placeholder="留空自动搜索 PATH 与默认安装目录"
+                  className="w-full px-3 py-2 rounded-lg bg-[#111520] border border-white/15 text-xs font-mono text-slate-200"
+                />
+              </div>
+            </div>
+            {cliNotice && (
+              <div className="text-[11px] text-cyan-200 bg-cyan-500/10 border border-cyan-400/25 rounded-lg px-3 py-2">
+                {cliNotice}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">接口地址（支持官方或第三方中转）</label>
+              <input
+                value={draft.llm_base_url}
+                onChange={(e) => setDraft({ ...draft, llm_base_url: e.target.value })}
+                placeholder="https://api.openai.com/v1"
+                className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">模型名称</label>
+              <input
+                value={draft.llm_model}
+                onChange={(e) => setDraft({ ...draft, llm_model: e.target.value })}
+                placeholder="例如：gpt-4o / deepseek-chat / gemini-2.5-pro"
+                className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="block text-xs text-slate-300 mb-1">接口密钥（API Key）</label>
+              <input
+                type="password"
+                value={draft.llm_api_key}
+                onChange={(e) => setDraft({ ...draft, llm_api_key: e.target.value })}
+                placeholder="sk-..."
+                className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+              />
+            </div>
+          </div>
+        )}
+
+        {llmTestResult && (
+          <div
+            className={`rounded-xl p-3 text-xs border ${
+              llmTestResult.ok
+                ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+                : "bg-rose-500/10 border-rose-500/30 text-rose-200"
+            }`}
+          >
+            {llmTestResult.text}
+          </div>
+        )}
+      </div>
+
+      {/* Suno 配乐 API 全自动接口（可选） */}
+      <div className="rounded-2xl bg-[#141822] border border-white/10 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+              <Music className="w-4 h-4 text-amber-400" /> Suno 配乐全自动 API（可选）
+            </h2>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              留空不影响免费的「内置 Suno 创作窗半自动模式」；填写第三方 Suno API 后可在「粗剪与配乐」中一键全自动生成配乐并落轨进剪映。
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">接口协议模式</label>
+            <select
+              value={draft.suno_api_mode || "suno_proxy"}
+              onChange={(e) => setDraft({ ...draft, suno_api_mode: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs text-slate-200"
+            >
+              <option value="suno_proxy">通用 Suno 中转协议 (/suno/submit/music · 推荐)</option>
+              <option value="sunoapi_org">SunoAPI.org 协议 (/api/v1/generate)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">Suno API 接口地址（Base URL）</label>
+            <input
+              value={draft.suno_api_base_url || ""}
+              onChange={(e) => setDraft({ ...draft, suno_api_base_url: e.target.value })}
+              placeholder="例如：https://api.your-suno-proxy.com"
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-xs text-slate-300 mb-1">Suno API 密钥（API Key）</label>
+            <input
+              type="password"
+              value={draft.suno_api_key || ""}
+              onChange={(e) => setDraft({ ...draft, suno_api_key: e.target.value })}
+              placeholder="sk-... 或服务商提供的 Bearer Token"
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 本地工具链 */}
+      <div className="rounded-2xl bg-[#141822] border border-white/10 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-emerald-400" /> 即梦客户端与内置技能模块
+          </h2>
+          <div className="flex gap-2">
+            <button
+              onClick={() => onRunDreamina("检测即梦账号状态", ["auth", "account", "--format", "json"])}
+              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white"
+            >
+              检测即梦账号
+            </button>
+            <button
+              onClick={() => onRunDreamina("打开浏览器完成即梦授权登录", ["auth", "login", "--format", "json"])}
+              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs text-white"
+            >
+              发起即梦授权登录
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">即梦客户端路径（留空则自动检测）</label>
+            <input
+              value={draft.dreamina_path}
+              onChange={(e) => setDraft({ ...draft, dreamina_path: e.target.value })}
+              placeholder="默认自动检测本机 dreamina-canvas（~/bin 或 /opt/homebrew/bin）"
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">自定义 Python 路径（正式版已内置免填）</label>
+            <input
+              value={draft.python_path}
+              onChange={(e) => setDraft({ ...draft, python_path: e.target.value })}
+              placeholder="留空默认使用随安装包内置的独立执行引擎"
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+            />
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-white/10">
+          <div className="text-xs font-medium text-slate-300 mb-2">已加载的精鹰全套核心技能规范（共 {skills.length} 项）</div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {skills.map((s) => (
+              <div
+                key={s.name}
+                title={s.path || s.name}
+                className="px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/5 flex items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-slate-200 truncate">{SKILL_CN_NAMES[s.name] || s.name}</span>
+                {s.found ? (
+                  <span className="text-emerald-400 flex items-center gap-1 shrink-0 text-[11px]">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> 已就绪
+                  </span>
+                ) : (
+                  <span className="text-rose-400 flex items-center gap-1 shrink-0 text-[11px]">
+                    <XCircle className="w-3.5 h-3.5" /> 缺失
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 在线更新 */}
+      <div className="rounded-2xl bg-[#141822] border border-white/10 p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+            <DownloadCloud className="w-4 h-4 text-amber-400" /> 团队版在线更新检查
+          </h2>
+          <button
+            onClick={handleCheckUpdate}
+            disabled={checkingUpdate}
+            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} /> 检查新版本
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-xs text-slate-300 mb-1">
+            版本更新清单地址（支持 GitHub Releases 或团队内网 latest.json 地址）
+          </label>
+          <input
+            value={draft.update_manifest_url}
+            onChange={(e) => setDraft({ ...draft, update_manifest_url: e.target.value })}
+            placeholder="https://github.com/<你的仓库>/releases/latest/download/latest.json"
+            className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+          />
+        </div>
+
+        {updateInfo && (
+          <div className="rounded-xl bg-[#0b0e15] border border-white/10 p-3 text-xs text-slate-200 flex items-center justify-between">
+            <span>{updateInfo.message}</span>
+            {updateInfo.has_update && updateInfo.download_url && (
+              <button
+                onClick={() => openExternalUrl(updateInfo.download_url)}
+                className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1"
+              >
+                下载新安装包 <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

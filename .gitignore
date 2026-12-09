@@ -1,0 +1,13 @@
+node_modules/
+dist/
+src-tauri/target/
+sidecar/build/
+.venv/
+.venv_sidecar/
+__pycache__/
+*.pyc
+.DS_Store
+src-tauri/resources/jy-sidecar
+src-tauri/resources/jy-sidecar.exe
+src-tauri/resources/dreamina-canvas
+src-tauri/resources/dreamina-canvas.exe
