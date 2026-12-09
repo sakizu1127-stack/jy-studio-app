@@ -373,6 +373,174 @@ async fn run_pipeline_script(
     Ok(res)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AssetVersionItem {
+    version_name: String,
+    label: String,
+    path: String,
+    size: u64,
+    mtime: u64,
+    is_active: bool,
+}
+
+fn asset_versions_dir(file_path: &Path) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    let stem = file_path.file_stem()?.to_str()?;
+    Some(parent.join(".versions").join(stem))
+}
+
+fn parse_version_num(name: &str) -> Option<u32> {
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let digits = stem.strip_prefix('v')?;
+    digits.parse::<u32>().ok()
+}
+
+fn list_version_files_sorted(vdir: &Path) -> Vec<(u32, PathBuf)> {
+    let mut items: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(vdir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(num) = parse_version_num(fname) {
+                        items.push((num, p));
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by_key(|(n, _)| *n);
+    items
+}
+
+fn next_version_num(vdir: &Path) -> u32 {
+    list_version_files_sorted(vdir)
+        .last()
+        .map(|(n, _)| n + 1)
+        .unwrap_or(1)
+}
+
+fn ensure_asset_versions_bootstrapped(file_path: &Path) -> Option<PathBuf> {
+    let vdir = asset_versions_dir(file_path)?;
+    let existing = list_version_files_sorted(&vdir);
+    let stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
+    let ext = file_path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let legacy_prev = file_path.with_file_name(format!("{stem}.prev.{ext}"));
+
+    if existing.is_empty() {
+        let _ = fs::create_dir_all(&vdir);
+        let mut idx = 1u32;
+        if legacy_prev.is_file() {
+            let v1 = vdir.join(format!("v{idx:02}.{ext}"));
+            let _ = fs::copy(&legacy_prev, &v1);
+            let _ = fs::remove_file(&legacy_prev);
+            idx += 1;
+        }
+        if file_path.is_file() {
+            let cur_v = vdir.join(format!("v{idx:02}.{ext}"));
+            let _ = fs::copy(file_path, &cur_v);
+            let _ = fs::write(vdir.join("active.txt"), format!("v{idx:02}.{ext}"));
+        }
+    }
+    Some(vdir)
+}
+
+fn archive_into_versions(file_path: &Path, src_path: &Path, set_active: bool) -> Option<PathBuf> {
+    let vdir = ensure_asset_versions_bootstrapped(file_path)?;
+    let _ = fs::create_dir_all(&vdir);
+    let ext = src_path
+        .extension()
+        .or_else(|| file_path.extension())
+        .and_then(|s| s.to_str())
+        .unwrap_or("png");
+    let next_n = next_version_num(&vdir);
+    let vname = format!("v{next_n:02}.{ext}");
+    let dst = vdir.join(&vname);
+    if fs::copy(src_path, &dst).is_ok() {
+        if set_active {
+            let _ = fs::write(vdir.join("active.txt"), &vname);
+        }
+        return Some(dst);
+    }
+    None
+}
+
+#[tauri::command]
+fn list_asset_versions(file_path: String) -> Result<Vec<AssetVersionItem>, String> {
+    let target = PathBuf::from(&file_path);
+    let Some(vdir) = ensure_asset_versions_bootstrapped(&target) else {
+        return Ok(Vec::new());
+    };
+    let active_name = fs::read_to_string(vdir.join("active.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let files = list_version_files_sorted(&vdir);
+    let last_idx = files.last().map(|(n, _)| *n);
+    let mut out = Vec::new();
+    for (num, p) in files {
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let meta = fs::metadata(&p).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_active = if !active_name.is_empty() {
+            fname == active_name
+        } else {
+            Some(num) == last_idx
+        };
+        out.push(AssetVersionItem {
+            version_name: fname,
+            label: format!("v{num}"),
+            path: p.to_string_lossy().to_string(),
+            size,
+            mtime,
+            is_active,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn switch_asset_version(file_path: String, version_path: String) -> Result<bool, String> {
+    let target = PathBuf::from(&file_path);
+    let src = PathBuf::from(&version_path);
+    if !src.is_file() {
+        return Err(format!("目标版本文件不存在: {version_path}"));
+    }
+    let Some(vdir) = ensure_asset_versions_bootstrapped(&target) else {
+        return Err("无法解析资产版本目录".to_string());
+    };
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::copy(&src, &target).map_err(|e| format!("切换版本覆盖原图失败: {e}"))?;
+    if let Some(vname) = src.file_name().and_then(|s| s.to_str()) {
+        let _ = fs::write(vdir.join("active.txt"), vname);
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn archive_extra_asset_version(file_path: String, temp_path: String) -> Result<bool, String> {
+    let target = PathBuf::from(&file_path);
+    let src = PathBuf::from(&temp_path);
+    if !src.is_file() {
+        return Err(format!("待归档图片不存在: {temp_path}"));
+    }
+    archive_into_versions(&target, &src, false)
+        .ok_or_else(|| "归档候选版本失败".to_string())?;
+    let _ = fs::remove_file(&src);
+    Ok(true)
+}
+
 #[tauri::command]
 async fn run_dreamina_cli(
     app: AppHandle,
@@ -383,9 +551,9 @@ async fn run_dreamina_cli(
     let bin = resolve_dreamina(&app, &settings);
 
     let res = tokio::task::spawn_blocking(move || {
-        // 兼容 dreamina-canvas resource download 不允许覆盖已存在文件：
-        // 若目标文件已存在，先安全备份为 <stem>.prev.<ext> 腾空路径；下载失败则自动回滚还原旧图。
+        // 兼容 dreamina-canvas resource download 不允许覆盖已存在文件，并自动归档多版本供卡片左上角切换：
         let is_res_download = args.iter().any(|a| a == "resource") && args.iter().any(|a| a == "download");
+        let mut download_out_path: Option<PathBuf> = None;
         let mut backup_pair: Option<(PathBuf, PathBuf)> = None;
         if is_res_download {
             if let Some(pos) = args.iter().position(|a| a == "--output" || a == "-o") {
@@ -394,7 +562,19 @@ async fn run_dreamina_cli(
                     if let Some(parent) = out_path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
+                    let is_temp_candidate = out_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.contains(".__cand_"))
+                        .unwrap_or(false);
+                    if !is_temp_candidate {
+                        download_out_path = Some(out_path.clone());
+                    }
                     if out_path.is_file() {
+                        if !is_temp_candidate {
+                            // 先把当前原图归档进 .versions/<stem>/v01... 保证历史版本永不丢失
+                            let _ = ensure_asset_versions_bootstrapped(&out_path);
+                        }
                         let stem = out_path
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -417,6 +597,16 @@ async fn run_dreamina_cli(
         if let Some((orig_path, prev_path)) = backup_pair {
             if !cmd_res.ok || !orig_path.is_file() {
                 let _ = fs::rename(&prev_path, &orig_path);
+            } else {
+                // 新图下载成功：把新图归档为新版本并设为 active，再清理临时 .prev 文件
+                let _ = archive_into_versions(&orig_path, &orig_path, true);
+                let _ = fs::remove_file(&prev_path);
+            }
+        } else if cmd_res.ok {
+            if let Some(out_p) = download_out_path {
+                if out_p.is_file() {
+                    let _ = ensure_asset_versions_bootstrapped(&out_p);
+                }
             }
         }
         cmd_res
@@ -2177,6 +2367,9 @@ pub fn run() {
             run_pipeline_script,
             run_dreamina_cli,
             get_dreamina_credits,
+            list_asset_versions,
+            switch_asset_version,
+            archive_extra_asset_version,
             list_skills,
             read_skill,
             watch_project,

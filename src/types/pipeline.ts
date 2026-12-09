@@ -159,6 +159,15 @@ export interface CmdResult {
   command: string;
 }
 
+export interface AssetVersionItem {
+  version_name: string;
+  label: string;
+  path: string;
+  size: number;
+  mtime: number;
+  is_active: boolean;
+}
+
 export interface DreaminaCreditsInfo {
   ok: boolean;
   available?: number | null;

@@ -2,7 +2,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { AiCliStatus, AppSettings, CmdResult, DreaminaCreditsInfo, ProjectSnapshot } from "../types/pipeline";
+import type { AiCliStatus, AppSettings, AssetVersionItem, CmdResult, DreaminaCreditsInfo, ProjectSnapshot } from "../types/pipeline";
 
 export function joinPath(base: string, ...parts: string[]): string {
   const sep = base.includes("\\") && !base.startsWith("/") ? "\\" : "/";
@@ -196,5 +196,17 @@ export async function launchCliAuthLogin(
 
 export async function getDreaminaCredits(): Promise<DreaminaCreditsInfo> {
   return await invoke<DreaminaCreditsInfo>("get_dreamina_credits");
+}
+
+export async function listAssetVersions(filePath: string): Promise<AssetVersionItem[]> {
+  return await invoke<AssetVersionItem[]>("list_asset_versions", { filePath });
+}
+
+export async function switchAssetVersion(filePath: string, versionPath: string): Promise<boolean> {
+  return await invoke<boolean>("switch_asset_version", { filePath, versionPath });
+}
+
+export async function archiveExtraAssetVersion(filePath: string, tempPath: string): Promise<boolean> {
+  return await invoke<boolean>("archive_extra_asset_version", { filePath, tempPath });
 }
 

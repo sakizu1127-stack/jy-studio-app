@@ -1,10 +1,9 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Image as ImageIcon,
   Users,
   Package,
   Table2,
-  Grid,
   Save,
   RotateCcw,
   CloudUpload,
@@ -15,14 +14,21 @@ import {
   Send,
   Download,
   Upload,
+  ChevronDown,
+  Layers,
+  Link2,
 } from "lucide-react";
-import type { CmdResult, FileItem, ProjectSnapshot } from "../types/pipeline";
+import type { AssetVersionItem, CmdResult, FileItem, ManifestJob, ProjectSnapshot } from "../types/pipeline";
 import {
+  archiveExtraAssetVersion,
   copyFilesToDir,
   joinPath,
+  listAssetVersions,
   mediaUrl,
   openInExplorer,
   pickFiles,
+  readTextFile,
+  switchAssetVersion,
   writeTextFile,
 } from "../services/tauri";
 
@@ -33,15 +39,25 @@ interface AssetsPageProps {
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
 }
 
-type AssetSubTab = "characters" | "scenes" | "props" | "sheets" | "review";
-type GenKind = "scene" | "character" | "prop" | "refined";
+type AssetSubTab = "characters" | "scenes" | "props" | "sheets";
+type GenKind = "scene" | "character" | "prop" | "board" | "refined";
 
 interface SubmittedTask {
   assetId: string;
+  label: string;
   kind: GenKind;
   submitId: string;
   projectId: string;
+  outputPath: string;
   statusText: string;
+  modeTag: string;
+}
+
+function formatShortTime(mtimeSec?: number): string {
+  if (!mtimeSec || mtimeSec <= 0) return "";
+  const d = new Date(mtimeSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export const AssetsPage: React.FC<AssetsPageProps> = ({
@@ -52,6 +68,9 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<AssetSubTab>("characters");
   const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
+  const [selectedPromptPath, setSelectedPromptPath] = useState<string | null>(null);
+  const [selectedOutputPath, setSelectedOutputPath] = useState<string | null>(null);
+  const [selectedSlotLabel, setSelectedSlotLabel] = useState<string>("");
   const [promptDraft, setPromptDraft] = useState<string>("");
   const [savingPrompt, setSavingPrompt] = useState(false);
 
@@ -59,30 +78,44 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const [showNewPrompt, setShowNewPrompt] = useState(false);
 
   const [genKind, setGenKind] = useState<GenKind>("character");
+  const [genReplaceInPlace, setGenReplaceInPlace] = useState<boolean>(true);
+  const [genMode, setGenMode] = useState<"t2i" | "i2i">("t2i");
+  const [genCount, setGenCount] = useState<1 | 2 | 4>(1);
   const [submittingGen, setSubmittingGen] = useState(false);
   const [tasks, setTasks] = useState<SubmittedTask[]>([]);
   const [promptFlash, setPromptFlash] = useState(false);
+  const [versionBump, setVersionBump] = useState<number>(0);
+
   const promptChipRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const flashTimerRef = useRef<number | null>(null);
+
+  const jobsById = useMemo(() => {
+    const map: Record<string, ManifestJob & { refs_saved?: string[]; refs_expected?: string[] }> = {};
+    const raw = (snapshot?.manifest as any)?.jobs;
+    const list: any[] = Array.isArray(raw) ? raw : raw ? Object.values(raw) : [];
+    for (const j of list) {
+      if (j && j.id) map[String(j.id)] = j;
+    }
+    return map;
+  }, [snapshot]);
 
   const refinedMap = useMemo(() => {
     const map: Record<string, { board?: FileItem; sheet?: FileItem }> = {};
     if (!snapshot) return map;
 
     const charStems = snapshot.files.characters.map((c) => c.stem);
-    // 剥离所有已知质感板 / 三视图精修后缀（兼容 _TEX_BOARD_3K4X3_v01 / _REFINED_INSET16X9_v01 / .board / .sheet / 中文后缀等）
     const stripSuffix = (stem: string) =>
       stem.replace(
         /(_TEX_BOARD(?:_[A-Za-z0-9]+)*|_REFINED(?:_[A-Za-z0-9]+)*|_BOARD(?:_[A-Za-z0-9]+)*|_SHEET(?:_[A-Za-z0-9]+)*|\.board|\.sheet|_质感板.*|_三视图.*)$/i,
         ""
       );
 
-    // 按 mtime 升序遍历，若存在 v01/v02 多版本则保留最新版本
-    const sortedRefined = [...snapshot.files.refined].sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
+    const sortedRefined = [...snapshot.files.refined]
+      .filter((f) => !f.stem.toLowerCase().endsWith(".prev"))
+      .sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
     for (const f of sortedRefined) {
       const lower = f.name.toLowerCase();
       let baseId = stripSuffix(f.stem);
-      // 兜底：若剥离后仍未命中角色列表，按最长前缀匹配对应角色定装名
       if (!charStems.includes(baseId)) {
         const matched = charStems
           .filter((cs) => f.stem === cs || f.stem.startsWith(`${cs}_`) || f.stem.startsWith(`${cs}.`))
@@ -105,26 +138,85 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
   const promptEntries = Object.entries(snapshot.files.asset_prompts);
 
-  const openPromptEditor = (id: string, kindHint?: GenKind) => {
-    setSelectedPromptId(id);
-    setPromptDraft(snapshot.files.asset_prompts[id]?.content || "");
-    if (kindHint) {
-      setGenKind(kindHint);
-    } else if (snapshot.files.scenes.some((s) => s.stem === id)) {
-      setGenKind("scene");
-    } else if (snapshot.files.props.some((p) => p.stem === id)) {
-      setGenKind("prop");
-    } else if (snapshot.files.characters.some((c) => c.stem === id)) {
-      setGenKind("character");
-    }
-
-    // 右侧提示词库自动滚动定位 + 脉冲发光反馈
+  const triggerPromptFlash = (chipId?: string) => {
     setPromptFlash(true);
     if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
     flashTimerRef.current = window.setTimeout(() => setPromptFlash(false), 650);
-    window.requestAnimationFrame(() => {
-      promptChipRefs.current[id]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    });
+    if (chipId) {
+      window.requestAnimationFrame(() => {
+        promptChipRefs.current[chipId]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
+  };
+
+  const openPromptEditor = async (
+    id: string,
+    kindHint?: GenKind,
+    opts?: {
+      promptPath?: string;
+      outputPath?: string;
+      slotLabel?: string;
+      chipId?: string;
+    }
+  ) => {
+    setSelectedPromptId(id);
+    const resolvedKind: GenKind =
+      kindHint ||
+      (id.endsWith(".board")
+        ? "board"
+        : id.endsWith(".sheet")
+        ? "refined"
+        : snapshot.files.scenes.some((s) => s.stem === id)
+        ? "scene"
+        : snapshot.files.props.some((p) => p.stem === id)
+        ? "prop"
+        : "character");
+    setGenKind(resolvedKind);
+
+    const job = jobsById[id];
+    const defaultPromptPath =
+      opts?.promptPath ||
+      (job?.prompt_file ? joinPath(snapshot.project_dir, job.prompt_file) : undefined) ||
+      snapshot.files.asset_prompts[id]?.path ||
+      (resolvedKind === "board" || resolvedKind === "refined"
+        ? joinPath(snapshot.project_dir, "01_assets", "refined", `${id}.txt`)
+        : joinPath(snapshot.project_dir, "01_assets", "prompts", `${id}.txt`));
+    setSelectedPromptPath(defaultPromptPath);
+
+    const defaultOutDir =
+      resolvedKind === "scene"
+        ? joinPath(snapshot.project_dir, "01_assets", "images", "scenes")
+        : resolvedKind === "prop"
+        ? joinPath(snapshot.project_dir, "01_assets", "images", "props")
+        : resolvedKind === "character"
+        ? joinPath(snapshot.project_dir, "01_assets", "images", "characters")
+        : joinPath(snapshot.project_dir, "01_assets", "refined");
+    const defaultOutPath =
+      opts?.outputPath ||
+      (job?.file ? joinPath(snapshot.project_dir, job.file) : joinPath(defaultOutDir, `${id}.png`));
+    setSelectedOutputPath(defaultOutPath);
+    setSelectedSlotLabel(opts?.slotLabel || "");
+
+    // 质感板/三视图默认图生图（保持上游定妆照与质感板连线），其他默认按是否已有节点由用户选择
+    if (resolvedKind === "board" || resolvedKind === "refined") {
+      setGenMode("i2i");
+    } else {
+      setGenMode("t2i");
+    }
+    setGenReplaceInPlace(Boolean(job?.node_id));
+
+    if (snapshot.files.asset_prompts[id]?.content !== undefined && !opts?.promptPath) {
+      setPromptDraft(snapshot.files.asset_prompts[id]?.content || "");
+    } else {
+      try {
+        const text = await readTextFile(defaultPromptPath);
+        setPromptDraft(text);
+      } catch {
+        setPromptDraft(snapshot.files.asset_prompts[id]?.content || "");
+      }
+    }
+
+    triggerPromptFlash(opts?.chipId || id);
   };
 
   const handleCreateNewPrompt = async () => {
@@ -136,6 +228,9 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     setShowNewPrompt(false);
     await onRefresh();
     setSelectedPromptId(id);
+    setSelectedPromptPath(path);
+    setSelectedOutputPath(null);
+    setSelectedSlotLabel("");
     setPromptDraft("");
   };
 
@@ -144,6 +239,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     setSavingPrompt(true);
     try {
       const path =
+        selectedPromptPath ||
         snapshot.files.asset_prompts[selectedPromptId]?.path ||
         joinPath(snapshot.project_dir, "01_assets", "prompts", `${selectedPromptId}.txt`);
       await writeTextFile(path, promptDraft);
@@ -180,26 +276,6 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     await onRefresh();
   };
 
-  const handleBuildContactSheets = async () => {
-    const groups: Array<[string, FileItem[]]> = [
-      ["scenes", snapshot.files.scenes],
-      ["characters", [...snapshot.files.characters, ...snapshot.files.refined]],
-      ["props", snapshot.files.props],
-    ];
-    for (const [label, list] of groups) {
-      if (list.length === 0) continue;
-      await onRunScript(`生成 ${label} 审图拼图`, "media", [
-        "sheet",
-        ...list.map((f) => f.path),
-        "--out",
-        joinPath(snapshot.project_dir, "01_assets", "review", `${label}_review.png`),
-      ]);
-    }
-    await onRefresh();
-    setSubTab("review");
-  };
-
-  // 真闭环：在即梦创建画布，并自动写回 pipeline_state.json
   const handleCreateCanvas = async () => {
     const name = snapshot.state?.project.name || "短剧项目画布";
     const res = await onRunDreamina("在即梦创建并绑定项目画布", [
@@ -214,21 +290,26 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     if (res.ok) {
       try {
         const parsed = JSON.parse(res.stdout);
-        const pid = parsed?.data?.project?.projectId || "";
+        const projectId = parsed?.data?.project?.projectId || "";
         const webUrl = parsed?.data?.project?.webUrl || "";
-        if (pid) {
-          const kv = [`canvas.project_id=${pid}`, `canvas.name=${name}`];
+        if (projectId) {
+          const kv = [`canvas.project_id=${projectId}`, `canvas.name=${name}`];
           if (webUrl) kv.push(`canvas.web_url=${webUrl}`);
-          await onRunScript("写入即梦画布编号到项目状态", "state", ["set", snapshot.project_dir, ...kv]);
+          await onRunScript("将即梦画布写入项目状态", "state", ["set", snapshot.project_dir, ...kv]);
           await onRefresh();
         }
-      } catch {
-        // 原始输出已在底部终端可见
-      }
+      } catch {}
     }
   };
 
-  // 真闭环：把当前提示词直接发给即梦画布生成图片
+  const currentJob = selectedPromptId ? jobsById[selectedPromptId] : undefined;
+  const currentNodeId = currentJob?.node_id || "";
+  const currentUpstreamRefs: string[] = useMemo(() => {
+    const raw = currentJob?.refs_saved || currentJob?.refs_expected || currentJob?.refs || [];
+    return Array.isArray(raw) ? raw.filter(Boolean) : [];
+  }, [currentJob]);
+
+  // 真闭环：支持「原地编辑画布原节点（保连线 + 累加画布版本）」或「新建画布节点」+ 多张抽卡
   const handleSubmitDreaminaImage = async () => {
     if (!selectedPromptId || !promptDraft.trim()) return;
     setSubmittingGen(true);
@@ -265,34 +346,79 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         scene: "21:9",
         character: "2:3",
         prop: "1:1",
+        board: "4:3",
         refined: "16:9",
       };
+      const resMap: Record<GenKind, string> = {
+        scene: "2K",
+        character: "2K",
+        prop: "2K",
+        board: "3K",
+        refined: "2K",
+      };
 
-      const res = await onRunDreamina(`即梦生图：${selectedPromptId}`, [
-        "node",
-        "create",
-        "image",
-        "--project-id",
-        projectId,
+      const useEditInPlace = genReplaceInPlace && Boolean(currentNodeId);
+      const effectiveMode: "t2i" | "i2i" =
+        genKind === "board" || genKind === "refined" ? "i2i" : genMode;
+
+      const cliArgs: string[] = useEditInPlace
+        ? [
+            "node",
+            "edit",
+            "image",
+            "--node-id",
+            currentNodeId,
+            "--project-id",
+            projectId,
+          ]
+        : [
+            "node",
+            "create",
+            "image",
+            "--project-id",
+            projectId,
+            "--title",
+            selectedPromptId,
+          ];
+
+      cliArgs.push(
         "--mode",
-        "t2i",
+        effectiveMode,
         "--model",
         "seedream_5.5",
         "--ratio",
         ratioMap[genKind],
         "--resolution",
-        "2K",
+        resMap[genKind],
         "--count",
-        "1",
+        String(genCount),
         "--prompt",
-        promptDraft.trim(),
-        "--title",
-        selectedPromptId,
-        "--run",
-        "--non-interactive",
-        "--format",
-        "json",
-      ]);
+        promptDraft.trim()
+      );
+
+      // 图生图时保留上游连线引用（质感板/三视图用原 refs_saved；单资产 i2i 引用原节点）
+      if (effectiveMode === "i2i") {
+        const refsToBind =
+          currentUpstreamRefs.length > 0
+            ? currentUpstreamRefs
+            : currentNodeId
+            ? [currentNodeId]
+            : [];
+        for (const r of refsToBind) {
+          cliArgs.push("--ref", r.includes(":") ? r : `node:${r}`);
+        }
+      }
+
+      cliArgs.push("--run", "--non-interactive", "--format", "json");
+
+      const modeTag = useEditInPlace
+        ? `原地替换原节点 (${effectiveMode} · ${genCount}张)`
+        : `新建节点 (${effectiveMode} · ${genCount}张)`;
+
+      const res = await onRunDreamina(
+        `即梦生图 [${useEditInPlace ? "原地保连线" : "新建"}]：${selectedPromptId}`,
+        cliArgs
+      );
 
       if (res.ok) {
         try {
@@ -302,13 +428,25 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             parsed?.data?.submitId ||
             "";
           if (submitId) {
+            const fallbackDir =
+              genKind === "scene"
+                ? joinPath(snapshot.project_dir, "01_assets", "images", "scenes")
+                : genKind === "prop"
+                ? joinPath(snapshot.project_dir, "01_assets", "images", "props")
+                : genKind === "character"
+                ? joinPath(snapshot.project_dir, "01_assets", "images", "characters")
+                : joinPath(snapshot.project_dir, "01_assets", "refined");
+            const outPath = selectedOutputPath || joinPath(fallbackDir, `${selectedPromptId}.png`);
             setTasks((prev) => [
               {
                 assetId: selectedPromptId,
+                label: selectedSlotLabel ? `${selectedPromptId} (${selectedSlotLabel})` : selectedPromptId,
                 kind: genKind,
                 submitId,
                 projectId,
-                statusText: "已提交，点击右侧按钮等待并下载",
+                outputPath: outPath,
+                modeTag,
+                statusText: "已提交，点击右侧按钮等待并下载入版本库",
               },
               ...prev,
             ]);
@@ -320,7 +458,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     }
   };
 
-  // 真闭环：等待任务完成并下载到对应资产目录
+  // 等待任务完成：第 1 张下载并设为当前正式图（自动归档新版本）；多张抽卡时把其余张全部收入版本选择器！
   const handleWaitAndDownload = async (task: SubmittedTask) => {
     setTasks((prev) =>
       prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "正在等待即梦出图..." } : t))
@@ -343,46 +481,78 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
     try {
       const parsed = JSON.parse(waitRes.stdout);
-      const resourceId =
-        parsed?.data?.resources?.[0]?.resourceId ||
-        parsed?.data?.resource?.resourceId ||
-        parsed?.data?.resourceId ||
-        "";
-      if (!resourceId) {
+      const resList: string[] = [];
+      if (Array.isArray(parsed?.data?.resources)) {
+        for (const item of parsed.data.resources) {
+          if (item?.resourceId) resList.push(String(item.resourceId));
+        }
+      }
+      if (resList.length === 0) {
+        const single =
+          parsed?.data?.resource?.resourceId ||
+          parsed?.data?.resourceId ||
+          "";
+        if (single) resList.push(String(single));
+      }
+      if (resList.length === 0) {
         setTasks((prev) =>
           prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "已返回但未解析到资源号，请看终端" } : t))
         );
         return;
       }
 
-      const dirMap: Record<GenKind, string> = {
-        scene: joinPath(snapshot.project_dir, "01_assets", "images", "scenes"),
-        character: joinPath(snapshot.project_dir, "01_assets", "images", "characters"),
-        prop: joinPath(snapshot.project_dir, "01_assets", "images", "props"),
-        refined: joinPath(snapshot.project_dir, "01_assets", "refined"),
-      };
-      const outPath = joinPath(dirMap[task.kind], `${task.assetId}.png`);
-
-      const dlRes = await onRunDreamina(`下载成图：${task.assetId}`, [
+      // 第 1 张：直接覆盖正式图并自动归档进 .versions/
+      const dlFirst = await onRunDreamina(`下载成图：${task.assetId}`, [
         "resource",
         "download",
-        resourceId,
+        resList[0],
         "--project-id",
         task.projectId,
         "--output",
-        outPath,
+        task.outputPath,
         "--format",
         "json",
       ]);
 
+      // 第 2..N 张：下载到临时路径并归档进版本选择器供挑选
+      let extraOk = 0;
+      for (let i = 1; i < resList.length; i++) {
+        const tempOut = task.outputPath.replace(/(\.[^.]+)$/, `.__cand_${i}$1`);
+        const dlExtra = await onRunDreamina(`下载候选图 #${i + 1}：${task.assetId}`, [
+          "resource",
+          "download",
+          resList[i],
+          "--project-id",
+          task.projectId,
+          "--output",
+          tempOut,
+          "--format",
+          "json",
+        ]);
+        if (dlExtra.ok) {
+          try {
+            await archiveExtraAssetVersion(task.outputPath, tempOut);
+            extraOk++;
+          } catch {}
+        }
+      }
+
       setTasks((prev) =>
         prev.map((t) =>
           t.submitId === task.submitId
-            ? { ...t, statusText: dlRes.ok ? "下载入库完成 ✓" : "下载失败，请查看终端" }
+            ? {
+                ...t,
+                statusText: dlFirst.ok
+                  ? `已入库 ${1 + extraOk} 张 ✓（可在卡片左上角切换版本）`
+                  : "下载失败，请查看终端",
+              }
             : t
         )
       );
-      if (dlRes.ok) await onRefresh();
+      if (dlFirst.ok) {
+        setVersionBump((v) => v + 1);
+        await onRefresh();
+      }
     } catch {
       setTasks((prev) =>
         prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "结果解析异常，请查看终端" } : t))
@@ -397,7 +567,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         <div>
           <h1 className="text-lg font-bold text-white">资产工坊（阶段 1 – 阶段 5）</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            管理 21:9 场景空景、2:3 角色定妆与 16:9 精修三视图、1:1 核心道具；支持直接编辑提示词并一键发往即梦出图与下载入库。
+            点击任意场景、道具或人物三格中的单张图即可在右侧修改提示词并原地重绘（保画布连线），卡片左上角支持多版本随时对比切换。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -408,12 +578,6 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             <CloudUpload className="w-3.5 h-3.5" /> 创建/绑定即梦画布
           </button>
           <button
-            onClick={handleBuildContactSheets}
-            className="px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5"
-          >
-            <Grid className="w-3.5 h-3.5 text-amber-400" /> 一键生成审图拼图
-          </button>
-          <button
             onClick={() => openInExplorer(joinPath(snapshot.project_dir, "01_assets"))}
             className="px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5"
           >
@@ -422,15 +586,30 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         </div>
       </div>
 
-      {/* 子标签页与导入按钮 */}
+      {/* 子标签页与导入按钮（已移除冗余审图拼图页） */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
         <div className="flex flex-wrap items-center gap-2">
           {[
-            { id: "characters", label: `角色与精修对照 (${snapshot.files.characters.length})`, icon: <Users className="w-3.5 h-3.5" /> },
-            { id: "scenes", label: `场景空景 (${snapshot.files.scenes.length})`, icon: <ImageIcon className="w-3.5 h-3.5" /> },
-            { id: "props", label: `核心道具 (${snapshot.files.props.length})`, icon: <Package className="w-3.5 h-3.5" /> },
-            { id: "sheets", label: `本地资产表 (${snapshot.files.sheets.length})`, icon: <Table2 className="w-3.5 h-3.5" /> },
-            { id: "review", label: `审图拼图 (${snapshot.files.review.length})`, icon: <Grid className="w-3.5 h-3.5" /> },
+            {
+              id: "characters",
+              label: `角色与精修对照 (${snapshot.files.characters.filter((c) => !c.stem.toLowerCase().endsWith(".prev")).length})`,
+              icon: <Users className="w-3.5 h-3.5" />,
+            },
+            {
+              id: "scenes",
+              label: `场景空景 (${snapshot.files.scenes.filter((s) => !s.stem.toLowerCase().endsWith(".prev")).length})`,
+              icon: <ImageIcon className="w-3.5 h-3.5" />,
+            },
+            {
+              id: "props",
+              label: `核心道具 (${snapshot.files.props.filter((p) => !p.stem.toLowerCase().endsWith(".prev")).length})`,
+              icon: <Package className="w-3.5 h-3.5" />,
+            },
+            {
+              id: "sheets",
+              label: `本地资产表 (${snapshot.files.sheets.length})`,
+              icon: <Table2 className="w-3.5 h-3.5" />,
+            },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -477,80 +656,181 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 snapshot.files.characters
                   .filter((c) => !c.stem.toLowerCase().endsWith(".prev"))
                   .map((charImg) => {
-                  const ref = refinedMap[charImg.stem];
-                  const isSelected = selectedPromptId === charImg.stem;
-                  return (
-                    <div
-                      key={charImg.path}
-                      onClick={() => openPromptEditor(charImg.stem, "character")}
-                      className={`rounded-xl bg-[#141822] border p-4 space-y-3 cursor-pointer transition-all duration-200 active:scale-[0.995] ${
-                        isSelected
-                          ? "border-cyan-400/80 ring-2 ring-cyan-400/35 shadow-[0_0_24px_rgba(34,211,238,0.18)]"
-                          : "border-white/10 hover:border-indigo-400/45"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div className={`text-sm font-semibold truncate ${isSelected ? "text-cyan-200" : "text-white"}`}>
-                            {charImg.stem}
-                          </div>
-                          {isSelected && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
-                              ✓ 已选中 · 右侧编辑
-                            </span>
-                          )}
-                          <div className="text-[11px] text-slate-400 font-mono truncate">{charImg.name}</div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              openPromptEditor(charImg.stem, "character");
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 text-[11px] text-indigo-300"
-                          >
-                            查看/编辑提示词
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleMarkRedo(charImg.stem);
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-[11px] text-rose-300 flex items-center gap-1"
-                          >
-                            <RotateCcw className="w-3 h-3" /> 标记重做
-                          </button>
-                        </div>
-                      </div>
+                    const ref = refinedMap[charImg.stem];
+                    const boardJobId = `${charImg.stem}.board`;
+                    const sheetJobId = `${charImg.stem}.sheet`;
+                    const isBaseSel = selectedPromptId === charImg.stem;
+                    const isBoardSel = selectedPromptId === boardJobId;
+                    const isSheetSel = selectedPromptId === sheetJobId;
+                    const isCardActive = isBaseSel || isBoardSel || isSheetSel;
 
-                      {/* 原图 vs 质感板 vs 三视图 并排对比 */}
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <div className="rounded-lg bg-black/40 border border-white/10 overflow-hidden">
-                          <div className="px-2.5 py-1 text-[10px] text-slate-400 bg-white/[0.03]">原始定妆照 (2:3)</div>
-                          <img src={mediaUrl(charImg.path, charImg.mtime)} alt={charImg.name} className="w-full h-56 object-contain bg-black/60" />
-                        </div>
-                        <div className="rounded-lg bg-black/40 border border-white/10 overflow-hidden">
-                          <div className="px-2.5 py-1 text-[10px] text-slate-400 bg-white/[0.03]">微距质感板 (4:3)</div>
-                          {ref?.board ? (
-                            <img src={mediaUrl(ref.board.path, ref.board.mtime)} alt={ref.board.name} className="w-full h-56 object-contain bg-black/60" />
-                          ) : (
-                            <div className="h-56 flex items-center justify-center text-[11px] text-slate-500">待阶段 4 生成质感板</div>
-                          )}
-                        </div>
-                        <div className="rounded-lg bg-black/40 border border-white/10 overflow-hidden">
-                          <div className="px-2.5 py-1 text-[10px] text-emerald-300 bg-emerald-500/10 flex items-center gap-1">
-                            <CheckCircle2 className="w-3 h-3" /> 精修三视图 (16:9 · 视频参考)
+                    return (
+                      <div
+                        key={charImg.path}
+                        className={`rounded-xl bg-[#141822] border p-4 space-y-3 transition-all duration-200 ${
+                          isCardActive
+                            ? "border-cyan-400/60 shadow-[0_0_24px_rgba(34,211,238,0.14)]"
+                            : "border-white/10 hover:border-indigo-400/35"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className={`text-sm font-semibold truncate ${isCardActive ? "text-cyan-200" : "text-white"}`}>
+                              {charImg.stem}
+                            </div>
+                            {isCardActive && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 shrink-0">
+                                ✓ 正在编辑：{isBaseSel ? "原始定妆照" : isBoardSel ? "微距质感板" : "精修三视图"}
+                              </span>
+                            )}
+                            <span className="text-[10px] text-slate-500 hidden sm:inline">
+                              点击下方任意单张图可单独修改与切换版本
+                            </span>
                           </div>
-                          {ref?.sheet ? (
-                            <img src={mediaUrl(ref.sheet.path, ref.sheet.mtime)} alt={ref.sheet.name} className="w-full h-56 object-contain bg-black/60" />
-                          ) : (
-                            <div className="h-56 flex items-center justify-center text-[11px] text-slate-500">待阶段 4 生成三视图</div>
-                          )}
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              onClick={() =>
+                                handleMarkRedo(isBoardSel ? boardJobId : isSheetSel ? sheetJobId : charImg.stem)
+                              }
+                              className="px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-[11px] text-rose-300 flex items-center gap-1"
+                            >
+                              <RotateCcw className="w-3 h-3" /> 标记重做
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 原图 vs 质感板 vs 三视图：3 张图各自独立点选、独立提示词、独立多版本选择！ */}
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          {/* 槽位 1：原始定妆照 (2:3) */}
+                          <div
+                            onClick={() =>
+                              openPromptEditor(charImg.stem, "character", {
+                                outputPath: charImg.path,
+                                slotLabel: "原始定妆照 2:3",
+                                chipId: charImg.stem,
+                              })
+                            }
+                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                              isBaseSel
+                                ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
+                                : "border-white/10 hover:border-indigo-400/50"
+                            }`}
+                          >
+                            <div className="px-2.5 py-1 text-[10px] flex items-center justify-between bg-white/[0.03] rounded-t-lg">
+                              <span className={isBaseSel ? "text-cyan-200 font-semibold" : "text-slate-400"}>
+                                ① 原始定妆照 (2:3)
+                              </span>
+                              {isBaseSel && <span className="text-cyan-300 font-semibold">✓ 编辑中</span>}
+                            </div>
+                            <div className="relative">
+                              <img
+                                src={mediaUrl(charImg.path, charImg.mtime)}
+                                alt={charImg.name}
+                                className="w-full h-56 object-contain bg-black/60"
+                              />
+                              <AssetVersionPicker
+                                filePath={charImg.path}
+                                refreshKey={`${charImg.mtime}_${versionBump}`}
+                                onSwitched={onRefresh}
+                              />
+                            </div>
+                          </div>
+
+                          {/* 槽位 2：微距质感板 (4:3) */}
+                          <div
+                            onClick={() =>
+                              openPromptEditor(boardJobId, "board", {
+                                promptPath: joinPath(snapshot.project_dir, "01_assets", "refined", `${charImg.stem}.board.txt`),
+                                outputPath:
+                                  ref?.board?.path ||
+                                  joinPath(snapshot.project_dir, "01_assets", "refined", `${charImg.stem}_TEX_BOARD_3K4X3_v01.png`),
+                                slotLabel: "微距质感板 4:3",
+                                chipId: charImg.stem,
+                              })
+                            }
+                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                              isBoardSel
+                                ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
+                                : "border-white/10 hover:border-indigo-400/50"
+                            }`}
+                          >
+                            <div className="px-2.5 py-1 text-[10px] flex items-center justify-between bg-white/[0.03] rounded-t-lg">
+                              <span className={isBoardSel ? "text-cyan-200 font-semibold" : "text-slate-400"}>
+                                ② 微距质感板 (4:3)
+                              </span>
+                              {isBoardSel && <span className="text-cyan-300 font-semibold">✓ 编辑中</span>}
+                            </div>
+                            <div className="relative">
+                              {ref?.board ? (
+                                <>
+                                  <img
+                                    src={mediaUrl(ref.board.path, ref.board.mtime)}
+                                    alt={ref.board.name}
+                                    className="w-full h-56 object-contain bg-black/60"
+                                  />
+                                  <AssetVersionPicker
+                                    filePath={ref.board.path}
+                                    refreshKey={`${ref.board.mtime}_${versionBump}`}
+                                    onSwitched={onRefresh}
+                                  />
+                                </>
+                              ) : (
+                                <div className="h-56 flex items-center justify-center text-[11px] text-slate-500">
+                                  点击可编写提示词并生成质感板
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 槽位 3：精修三视图 (16:9) */}
+                          <div
+                            onClick={() =>
+                              openPromptEditor(sheetJobId, "refined", {
+                                promptPath: joinPath(snapshot.project_dir, "01_assets", "refined", `${charImg.stem}.sheet.txt`),
+                                outputPath:
+                                  ref?.sheet?.path ||
+                                  joinPath(snapshot.project_dir, "01_assets", "refined", `${charImg.stem}_REFINED_INSET16X9_v01.png`),
+                                slotLabel: "精修三视图 16:9",
+                                chipId: charImg.stem,
+                              })
+                            }
+                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                              isSheetSel
+                                ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
+                                : "border-white/10 hover:border-emerald-400/50"
+                            }`}
+                          >
+                            <div className="px-2.5 py-1 text-[10px] bg-emerald-500/10 flex items-center justify-between rounded-t-lg">
+                              <span className="text-emerald-300 flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" /> ③ 精修三视图 (16:9)
+                              </span>
+                              {isSheetSel && <span className="text-cyan-300 font-semibold">✓ 编辑中</span>}
+                            </div>
+                            <div className="relative">
+                              {ref?.sheet ? (
+                                <>
+                                  <img
+                                    src={mediaUrl(ref.sheet.path, ref.sheet.mtime)}
+                                    alt={ref.sheet.name}
+                                    className="w-full h-56 object-contain bg-black/60"
+                                  />
+                                  <AssetVersionPicker
+                                    filePath={ref.sheet.path}
+                                    refreshKey={`${ref.sheet.mtime}_${versionBump}`}
+                                    onSwitched={onRefresh}
+                                  />
+                                </>
+                              ) : (
+                                <div className="h-56 flex items-center justify-center text-[11px] text-slate-500">
+                                  点击可编写提示词并生成三视图
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })
+                    );
+                  })
               )}
             </div>
           )}
@@ -559,10 +839,14 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             <MediaGrid
               items={snapshot.files.scenes.filter((f) => !f.stem.toLowerCase().endsWith(".prev"))}
               selectedId={selectedPromptId}
+              versionBump={versionBump}
               emptyText="暂无场景空景图（默认 21:9 电影宽幅）。可在右侧编写提示词后直接发往即梦出图，或导入本地成图。"
               aspectClass="aspect-[21/9]"
-              onEditPrompt={(id) => openPromptEditor(id, "scene")}
+              onEditPrompt={(item) =>
+                openPromptEditor(item.stem, "scene", { outputPath: item.path, slotLabel: "场景空景 21:9" })
+              }
               onRedo={handleMarkRedo}
+              onSwitched={onRefresh}
             />
           )}
 
@@ -570,10 +854,14 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             <MediaGrid
               items={snapshot.files.props.filter((f) => !f.stem.toLowerCase().endsWith(".prev"))}
               selectedId={selectedPromptId}
+              versionBump={versionBump}
               emptyText="暂无核心道具成图（默认 1:1）。"
               aspectClass="aspect-square"
-              onEditPrompt={(id) => openPromptEditor(id, "prop")}
+              onEditPrompt={(item) =>
+                openPromptEditor(item.stem, "prop", { outputPath: item.path, slotLabel: "核心道具 1:1" })
+              }
               onRedo={handleMarkRedo}
+              onSwitched={onRefresh}
             />
           )}
 
@@ -617,26 +905,11 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
               )}
             </div>
           )}
-
-          {subTab === "review" && (
-            <div className="space-y-4">
-              {snapshot.files.review.length === 0 ? (
-                <EmptyHint text="暂无审图拼图，点击右上角「一键生成审图拼图」即可自动拼接场景、角色与道具总览图。" />
-              ) : (
-                snapshot.files.review.map((img) => (
-                  <div key={img.path} className="rounded-xl bg-[#141822] border border-white/10 overflow-hidden">
-                    <div className="px-4 py-2 border-b border-white/10 text-xs text-slate-300">{img.name}</div>
-                    <img src={mediaUrl(img.path, img.mtime)} alt={img.name} className="w-full max-h-[540px] object-contain bg-black" />
-                  </div>
-                ))
-              )}
-            </div>
-          )}
         </div>
 
-        {/* 右侧：提示词库 + 一键即梦生图控制台 */}
+        {/* 右侧：提示词库 + 一键即梦原地生图控制台 */}
         <div
-          className={`rounded-2xl bg-[#141822] border p-4 flex flex-col gap-3 h-[calc(100vh-230px)] sticky top-6 transition-all duration-300 ${
+          className={`rounded-2xl bg-[#141822] border p-4 flex flex-col gap-3 h-[calc(100vh-220px)] sticky top-6 transition-all duration-300 ${
             promptFlash
               ? "border-cyan-400/80 ring-2 ring-cyan-400/35 shadow-[0_0_24px_rgba(34,211,238,0.2)]"
               : "border-white/10"
@@ -682,7 +955,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
             </div>
           )}
 
-          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pb-2 border-b border-white/10">
+          <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pb-2 border-b border-white/10">
             {promptEntries.length === 0 ? (
               <span className="text-xs text-slate-500">暂无提示词文件，点上方「新建」创建</span>
             ) : (
@@ -694,7 +967,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                   }}
                   onClick={() => openPromptEditor(id)}
                   className={`px-2 py-1 rounded text-[11px] border transition-all ${
-                    selectedPromptId === id
+                    selectedPromptId === id || selectedPromptId === `${id}.board` || selectedPromptId === `${id}.sheet`
                       ? "bg-cyan-500/25 text-cyan-100 border-cyan-400/60 shadow-sm shadow-cyan-500/25 font-medium"
                       : "bg-white/[0.03] text-slate-300 border-white/10 hover:bg-white/10"
                   }`}
@@ -706,20 +979,96 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           </div>
 
           <div className="flex-1 flex flex-col min-h-0">
-            <div className="text-[11px] text-slate-400 mb-1">
-              {selectedPromptId ? `当前编辑：${selectedPromptId}.txt` : "点选或新建资产编号后可在此编写生图提示词"}
+            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 mb-1">
+              <span className="truncate">
+                {selectedPromptId
+                  ? `当前编辑：${selectedPromptId}.txt${selectedSlotLabel ? ` · ${selectedSlotLabel}` : ""}`
+                  : "点选左侧任意图片或上方编号开始编辑"}
+              </span>
+              {currentNodeId && (
+                <span className="text-[10px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-400/25 px-1.5 py-0.5 rounded shrink-0 flex items-center gap-1">
+                  <Link2 className="w-2.5 h-2.5" /> {currentNodeId}
+                </span>
+              )}
             </div>
             <textarea
               value={promptDraft}
               onChange={(e) => setPromptDraft(e.target.value)}
               disabled={!selectedPromptId}
-              placeholder="在此输入生图提示词，支持直接点击下方按钮发送给即梦出图..."
+              placeholder="在此输入生图提示词，支持原地替换画布原节点并保连线..."
               className="flex-1 w-full rounded-xl bg-[#0b0e15] border border-white/10 p-3 text-xs font-mono text-slate-200 leading-relaxed resize-none focus:outline-none focus:border-indigo-400 disabled:opacity-50"
             />
           </div>
 
-          {/* 即梦直连生图操作条 */}
+          {/* 即梦直连生图操作条（支持原地替换原节点保连线 + t2i/i2i + 多张抽卡） */}
           <div className="pt-2 border-t border-white/10 space-y-2">
+            {/* 原地替换节点 / 生图模式 / 出图张数 */}
+            <div className="rounded-lg bg-[#0b0e15] border border-white/10 p-2 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  className={`flex items-center gap-1.5 select-none ${
+                    currentNodeId ? "cursor-pointer text-emerald-200" : "opacity-50 text-slate-500"
+                  }`}
+                  title={
+                    currentNodeId
+                      ? `直接编辑即梦原节点 ${currentNodeId} 并重跑，下游连线 100% 保留`
+                      : "该资产尚未记录画布原节点，将自动新建画布节点"
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={genReplaceInPlace && Boolean(currentNodeId)}
+                    disabled={!currentNodeId}
+                    onChange={(e) => setGenReplaceInPlace(e.target.checked)}
+                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                  />
+                  原地替换画布原节点（保连线）
+                </label>
+
+                <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-md">
+                  {([1, 2, 4] as const).map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setGenCount(cnt)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition ${
+                        genCount === cnt ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {cnt}张
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1 bg-white/5 p-0.5 rounded-md">
+                  <button
+                    type="button"
+                    onClick={() => setGenMode("t2i")}
+                    disabled={genKind === "board" || genKind === "refined"}
+                    className={`px-2 py-0.5 rounded text-[10px] transition disabled:opacity-40 ${
+                      genMode === "t2i" ? "bg-cyan-600 text-white" : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    文生图 (t2i)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGenMode("i2i")}
+                    className={`px-2 py-0.5 rounded text-[10px] transition ${
+                      genMode === "i2i" ? "bg-cyan-600 text-white" : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    参考原图改图 (i2i)
+                  </button>
+                </div>
+                <span className="text-[10px] text-slate-500 truncate">
+                  {genCount > 1 ? "多张自动进左上角版本选择" : "旧图自动存为历史版本"}
+                </span>
+              </div>
+            </div>
+
             <div className="flex items-center gap-2">
               <select
                 value={genKind}
@@ -727,9 +1076,10 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0b0e15] border border-white/15 text-xs text-slate-200"
               >
                 <option value="character">角色定妆 (2:3 · 2K)</option>
+                <option value="board">微距质感板 (4:3 · 3K)</option>
+                <option value="refined">精修三视图 (16:9 · 2K)</option>
                 <option value="scene">场景空景 (21:9 · 2K)</option>
                 <option value="prop">核心道具 (1:1 · 2K)</option>
-                <option value="refined">精修三视图 (16:9 · 2K)</option>
               </select>
               <button
                 onClick={handleSubmitDreaminaImage}
@@ -748,7 +1098,12 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                     className="px-2.5 py-1.5 rounded-lg bg-[#0b0e15] border border-white/10 flex items-center justify-between gap-2 text-[11px]"
                   >
                     <div className="min-w-0">
-                      <div className="text-slate-200 truncate font-medium">{task.assetId}</div>
+                      <div className="text-slate-200 truncate font-medium flex items-center gap-1.5">
+                        <span className="truncate">{task.label}</span>
+                        <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-slate-300 shrink-0">
+                          {task.modeTag}
+                        </span>
+                      </div>
                       <div className="text-[10px] text-slate-400 truncate">{task.statusText}</div>
                     </div>
                     <button
@@ -768,6 +1123,130 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   );
 };
 
+/* 卡片左上角「可选择」多版本切换器（类似即梦画布的 2 v 版本切换，随时回滚与对比） */
+const AssetVersionPicker: React.FC<{
+  filePath: string;
+  refreshKey: string;
+  onSwitched: () => Promise<void>;
+}> = ({ filePath, refreshKey, onSwitched }) => {
+  const [versions, setVersions] = useState<AssetVersionItem[]>([]);
+  const [open, setOpen] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    listAssetVersions(filePath)
+      .then((list) => {
+        if (alive) setVersions(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [filePath, refreshKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [open]);
+
+  if (versions.length === 0) return null;
+
+  const active = versions.find((v) => v.is_active) || versions[versions.length - 1];
+  const hasMulti = versions.length > 1;
+
+  const handleSelect = async (ver: AssetVersionItem) => {
+    if (ver.is_active || switching) {
+      setOpen(false);
+      return;
+    }
+    setSwitching(true);
+    try {
+      await switchAssetVersion(filePath, ver.path);
+      const latest = await listAssetVersions(filePath);
+      setVersions(latest);
+      setOpen(false);
+      await onSwitched();
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  return (
+    <div
+      ref={boxRef}
+      onClick={(e) => e.stopPropagation()}
+      className="absolute top-2 left-2 z-20"
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        title="切换此资产的历史生成版本（选中即设为当前正式生效图）"
+        className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold flex items-center gap-1 backdrop-blur-md border shadow-md transition ${
+          hasMulti
+            ? "bg-indigo-600/90 hover:bg-indigo-500 text-white border-indigo-300/60"
+            : "bg-black/65 hover:bg-black/80 text-slate-200 border-white/20"
+        }`}
+      >
+        <Layers className="w-2.5 h-2.5" />
+        <span>
+          {active.label}
+          {hasMulti ? ` / 共${versions.length}版` : ""}
+        </span>
+        <ChevronDown className={`w-2.5 h-2.5 transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+
+      {open && (
+        <div className="mt-1.5 w-52 rounded-xl bg-[#111520]/95 backdrop-blur-md border border-white/15 shadow-2xl p-1.5 space-y-1 max-h-64 overflow-y-auto">
+          <div className="px-2 py-1 text-[10px] text-slate-400 border-b border-white/10 flex items-center justify-between">
+            <span>选择正式生效版本</span>
+            <span className="font-mono">{versions.length} 个版本</span>
+          </div>
+          {[...versions].reverse().map((ver) => (
+            <button
+              key={ver.path}
+              type="button"
+              disabled={switching}
+              onClick={() => handleSelect(ver)}
+              className={`w-full p-1.5 rounded-lg flex items-center gap-2 text-left transition ${
+                ver.is_active
+                  ? "bg-cyan-500/20 border border-cyan-400/50"
+                  : "hover:bg-white/10 border border-transparent"
+              }`}
+            >
+              <img
+                src={mediaUrl(ver.path, ver.mtime)}
+                alt={ver.label}
+                className="w-9 h-9 rounded object-cover bg-black shrink-0 border border-white/10"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-mono font-semibold text-white">{ver.label}</span>
+                  {ver.is_active && (
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200">
+                      当前生效
+                    </span>
+                  )}
+                </div>
+                <div className="text-[9px] text-slate-400 font-mono truncate">
+                  {formatShortTime(ver.mtime)} · {(ver.size / 1024 / 1024).toFixed(1)}MB
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const EmptyHint: React.FC<{ text: string }> = ({ text }) => (
   <div className="rounded-xl bg-[#141822] border border-dashed border-white/15 p-10 text-center text-xs text-slate-400">
     {text}
@@ -777,11 +1256,13 @@ const EmptyHint: React.FC<{ text: string }> = ({ text }) => (
 const MediaGrid: React.FC<{
   items: FileItem[];
   selectedId?: string | null;
+  versionBump: number;
   emptyText: string;
   aspectClass: string;
-  onEditPrompt: (id: string) => void;
+  onEditPrompt: (item: FileItem) => void;
   onRedo: (id: string) => void;
-}> = ({ items, selectedId, emptyText, aspectClass, onEditPrompt, onRedo }) => {
+  onSwitched: () => Promise<void>;
+}> = ({ items, selectedId, versionBump, emptyText, aspectClass, onEditPrompt, onRedo, onSwitched }) => {
   if (items.length === 0) return <EmptyHint text={emptyText} />;
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -790,18 +1271,24 @@ const MediaGrid: React.FC<{
         return (
           <div
             key={item.path}
-            onClick={() => onEditPrompt(item.stem)}
-            className={`group rounded-xl bg-[#141822] border overflow-hidden cursor-pointer transition-all duration-200 active:scale-[0.985] ${
+            onClick={() => onEditPrompt(item)}
+            className={`group rounded-xl bg-[#141822] border overflow-visible cursor-pointer transition-all duration-200 active:scale-[0.985] ${
               isSelected
                 ? "border-cyan-400/85 ring-2 ring-cyan-400/40 shadow-[0_0_24px_rgba(34,211,238,0.22)]"
                 : "border-white/10 hover:border-indigo-400/50 hover:shadow-lg hover:shadow-black/30"
             }`}
           >
-            <div className={`relative w-full ${aspectClass} bg-black/70 overflow-hidden`}>
+            <div className={`relative w-full ${aspectClass} bg-black/70 rounded-t-xl`}>
               <img
                 src={mediaUrl(item.path, item.mtime)}
                 alt={item.name}
-                className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.03]"
+                className="w-full h-full object-contain rounded-t-xl transition-transform duration-300 group-hover:scale-[1.02]"
+              />
+              {/* 卡片左上角多版本选择器 */}
+              <AssetVersionPicker
+                filePath={item.path}
+                refreshKey={`${item.mtime}_${versionBump}`}
+                onSwitched={onSwitched}
               />
               {isSelected ? (
                 <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/90 text-slate-950 shadow-md">
@@ -824,7 +1311,7 @@ const MediaGrid: React.FC<{
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    onEditPrompt(item.stem);
+                    onEditPrompt(item);
                   }}
                   className={`px-2 py-1 rounded text-[11px] transition ${
                     isSelected
