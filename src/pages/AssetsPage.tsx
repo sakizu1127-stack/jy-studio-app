@@ -304,10 +304,8 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
   const currentJob = selectedPromptId ? jobsById[selectedPromptId] : undefined;
   const currentNodeId = currentJob?.node_id || "";
-  const currentUpstreamRefs: string[] = useMemo(() => {
-    const raw = currentJob?.refs_saved || currentJob?.refs_expected || currentJob?.refs || [];
-    return Array.isArray(raw) ? raw.filter(Boolean) : [];
-  }, [currentJob]);
+  const rawUpstreamRefs = currentJob?.refs_saved || currentJob?.refs_expected || currentJob?.refs || [];
+  const currentUpstreamRefs: string[] = Array.isArray(rawUpstreamRefs) ? rawUpstreamRefs.filter(Boolean) : [];
 
   // 真闭环：支持「原地编辑画布原节点（保连线 + 累加画布版本）」或「新建画布节点」+ 多张抽卡
   const handleSubmitDreaminaImage = async () => {
