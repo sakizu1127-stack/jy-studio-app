@@ -69,7 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
         <div>
           <div className="text-sm font-semibold tracking-wide text-white">精鹰短剧工作台</div>
-          <div className="text-[11px] text-slate-400">全流程可视化版 v0.2.8</div>
+          <div className="text-[11px] text-slate-400">全流程可视化版 v0.2.9</div>
         </div>
       </div>
 

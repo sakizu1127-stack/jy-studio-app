@@ -28,30 +28,33 @@ SKILL_NAMES = [
 
 
 def sync_bundled_skills() -> None:
+    src_root = Path.home() / ".agents" / "skills"
+    found = [name for name in SKILL_NAMES if (src_root / name / "SKILL.md").is_file()]
+    if not found:
+        existing = sum(1 for name in SKILL_NAMES if (BUNDLED_SKILLS / name / "SKILL.md").is_file())
+        print(f"[build_sidecar] Using repo bundled_skills: {existing}/{len(SKILL_NAMES)}")
+        return
     if BUNDLED_SKILLS.exists():
         shutil.rmtree(BUNDLED_SKILLS)
     BUNDLED_SKILLS.mkdir(parents=True, exist_ok=True)
-    src_root = Path.home() / ".agents" / "skills"
-    copied = 0
-    for name in SKILL_NAMES:
-        sk_file = src_root / name / "SKILL.md"
-        if sk_file.is_file():
-            dst_dir = BUNDLED_SKILLS / name
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sk_file, dst_dir / "SKILL.md")
-            copied += 1
-    print(f"[build_sidecar] 已收集随包内置 Skills: {copied}/{len(SKILL_NAMES)}")
+    for name in found:
+        dst_dir = BUNDLED_SKILLS / name
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_root / name / "SKILL.md", dst_dir / "SKILL.md")
+    print(f"[build_sidecar] Synced bundled_skills: {len(found)}/{len(SKILL_NAMES)}")
 
 
 def ensure_pyinstaller() -> None:
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
-        print("[build_sidecar] 正在安装 PyInstaller ...")
+        print("[build_sidecar] Installing PyInstaller ...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "pyinstaller"])
 
 
 def build() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ensure_pyinstaller()
     sync_bundled_skills()
     RES_DIR.mkdir(parents=True, exist_ok=True)
@@ -132,15 +135,15 @@ def build() -> None:
         "zipfile",
         str(SIDECAR_DIR / "jy_sidecar.py"),
     ]
-    print(f"[build_sidecar] 开始构建 {out_name} ...")
+    print(f"[build_sidecar] Building {out_name} ...")
     subprocess.check_call(cmd, cwd=str(SIDECAR_DIR))
     exe_path = RES_DIR / out_name
     if not exe_path.is_file():
-        raise RuntimeError(f"构建失败，未找到 {exe_path}")
+        raise RuntimeError(f"Build failed, missing {exe_path}")
     if not is_win:
         os.chmod(exe_path, 0o755)
     size_mb = exe_path.stat().st_size / 1024 / 1024
-    print(f"[build_sidecar] 构建成功: {exe_path} ({size_mb:.1f} MB)")
+    print(f"[build_sidecar] Build OK: {exe_path} ({size_mb:.1f} MB)")
 
 
 if __name__ == "__main__":

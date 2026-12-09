@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   build-windows:
     name: Build Windows x64 (.exe)
@@ -66,7 +70,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Apple Silicon (.dmg)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
