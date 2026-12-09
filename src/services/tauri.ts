@@ -123,6 +123,27 @@ export async function checkAppUpdate(): Promise<{
   return await invoke("check_app_update");
 }
 
+export interface UpdateDownloadProgress {
+  stage: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+export async function downloadAndInstallUpdate(url: string, version?: string): Promise<string> {
+  return await invoke<string>("download_and_install_update", {
+    url,
+    version: version ?? null,
+  });
+}
+
+export async function onUpdateDownloadProgress(
+  handler: (p: UpdateDownloadProgress) => void
+): Promise<UnlistenFn> {
+  return await listen<UpdateDownloadProgress>("update-download-progress", (e) => handler(e.payload));
+}
+
 export async function openSunoWindow(url?: string): Promise<boolean> {
   return await invoke<boolean>("open_suno_window", { url: url ?? null });
 }

@@ -16,11 +16,14 @@ import { SKILL_CN_NAMES, type AiCliStatus, type AppSettings, type CmdResult } fr
 import {
   checkAppUpdate,
   detectAiClis,
+  downloadAndInstallUpdate,
   launchCliAuthLogin,
   listSkills,
   llmChat,
+  onUpdateDownloadProgress,
   openExternalUrl,
   saveAppSettings,
+  type UpdateDownloadProgress,
 } from "../services/tauri";
 
 interface SettingsPageProps {
@@ -43,6 +46,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [cliNotice, setCliNotice] = useState<string>("");
   const [updateInfo, setUpdateInfo] = useState<any>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string>("");
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    onUpdateDownloadProgress((p) => {
+      setUpdateProgress(p);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const refreshClis = () => {
     detectAiClis()
@@ -91,6 +111,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
+    setUpdateError("");
     try {
       await saveAppSettings(draft);
       onUpdateSettings(draft);
@@ -100,6 +121,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setUpdateInfo({ message: `检查更新失败: ${String(err)}`, has_update: false });
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  const handleAutoInstallUpdate = async () => {
+    if (!updateInfo?.download_url || installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateError("");
+    setUpdateProgress({
+      stage: "connecting",
+      downloaded: 0,
+      total: 0,
+      percent: 0,
+      message: "正在准备下载新安装包...",
+    });
+    try {
+      await downloadAndInstallUpdate(updateInfo.download_url, updateInfo.latest_version || undefined);
+    } catch (err) {
+      setUpdateError(`自动下载安装失败：${String(err)}（你也可以点右侧「浏览器下载」手动安装）`);
+      setInstallingUpdate(false);
     }
   };
 
@@ -447,15 +487,57 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         </div>
 
         {updateInfo && (
-          <div className="rounded-xl bg-[#0b0e15] border border-white/10 p-3 text-xs text-slate-200 flex items-center justify-between">
-            <span>{updateInfo.message}</span>
-            {updateInfo.has_update && updateInfo.download_url && (
-              <button
-                onClick={() => openExternalUrl(updateInfo.download_url)}
-                className="px-3 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1"
-              >
-                下载新安装包 <ExternalLink className="w-3 h-3" />
-              </button>
+          <div className="rounded-xl bg-[#0b0e15] border border-white/10 p-3 text-xs text-slate-200 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="font-medium text-slate-100">{updateInfo.message}</div>
+                {updateInfo.notes && (
+                  <div className="text-[11px] text-slate-400 mt-0.5">{updateInfo.notes}</div>
+                )}
+              </div>
+              {updateInfo.has_update && updateInfo.download_url && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={handleAutoInstallUpdate}
+                    disabled={installingUpdate}
+                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-55 text-white font-medium flex items-center gap-1.5 shadow-sm"
+                  >
+                    <DownloadCloud className="w-3.5 h-3.5" />
+                    {installingUpdate ? "正在下载并自动安装..." : "一键下载并自动覆盖安装"}
+                  </button>
+                  <button
+                    onClick={() => openExternalUrl(updateInfo.download_url)}
+                    disabled={installingUpdate}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] text-slate-200 flex items-center gap-1"
+                  >
+                    浏览器下载 <ExternalLink className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {updateProgress && installingUpdate && (
+              <div className="space-y-1.5 pt-1 border-t border-white/10">
+                <div className="flex items-center justify-between text-[11px] text-cyan-200 font-mono">
+                  <span>{updateProgress.message}</span>
+                  <span>{updateProgress.percent}%</span>
+                </div>
+                <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all duration-200"
+                    style={{ width: `${Math.max(4, updateProgress.percent)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  下载完成后将自动关闭旧版、静默覆盖安装并重新启动新版（所有本地配置与项目数据完整保留）。
+                </div>
+              </div>
+            )}
+
+            {updateError && (
+              <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-2.5 py-1.5">
+                {updateError}
+              </div>
             )}
           </div>
         )}

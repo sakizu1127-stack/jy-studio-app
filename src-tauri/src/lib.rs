@@ -1516,6 +1516,168 @@ async fn check_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UpdateDownloadProgress {
+    stage: String,
+    downloaded: u64,
+    total: u64,
+    percent: u8,
+    message: String,
+}
+
+/// 软件内一键流式下载新版本安装包，并自动退出当前旧版、静默覆盖安装并重新启动（支持 Windows x64 与 macOS Apple Silicon）
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    url: String,
+    version: Option<String>,
+) -> Result<String, String> {
+    let url_trim = url.trim().to_string();
+    if !(url_trim.starts_with("https://") || url_trim.starts_with("http://")) {
+        return Err("无效的更新下载地址，仅支持 http/https 链接".to_string());
+    }
+    let ver_safe = version
+        .unwrap_or_else(|| "latest".to_string())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect::<String>();
+    let ext = if cfg!(target_os = "windows") { "exe" } else { "dmg" };
+    let target_file = std::env::temp_dir().join(format!("JY-Studio-Update-{ver_safe}.{ext}"));
+
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateDownloadProgress {
+            stage: "connecting".to_string(),
+            downloaded: 0,
+            total: 0,
+            percent: 0,
+            message: "正在连接 GitHub Releases 下载新安装包...".to_string(),
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .user_agent("JY-Studio-AutoUpdater/1.0")
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let mut resp = client
+        .get(&url_trim)
+        .send()
+        .await
+        .map_err(|e| format!("请求安装包失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载安装包失败: HTTP {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+
+    let mut file = fs::File::create(&target_file)
+        .map_err(|e| format!("创建临时安装文件失败: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("下载过程中断: {e}"))?
+    {
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入安装包失败: {e}"))?;
+        downloaded += chunk.len() as u64;
+        if last_emit.elapsed() >= Duration::from_millis(180) {
+            let pct = if total > 0 {
+                ((downloaded as f64 / total as f64) * 100.0).min(99.0) as u8
+            } else {
+                0
+            };
+            let _ = app.emit(
+                "update-download-progress",
+                UpdateDownloadProgress {
+                    stage: "downloading".to_string(),
+                    downloaded,
+                    total,
+                    percent: pct,
+                    message: if total > 0 {
+                        format!(
+                            "正在下载 v{ver_safe}：{:.1} MB / {:.1} MB ({pct}%)",
+                            downloaded as f64 / 1024.0 / 1024.0,
+                            total as f64 / 1024.0 / 1024.0
+                        )
+                    } else {
+                        format!("正在下载 v{ver_safe}：{:.1} MB", downloaded as f64 / 1024.0 / 1024.0)
+                    },
+                },
+            );
+            last_emit = Instant::now();
+        }
+    }
+    file.flush().map_err(|e| format!("刷盘失败: {e}"))?;
+    drop(file);
+
+    if downloaded < 1_000_000 {
+        let _ = fs::remove_file(&target_file);
+        return Err("下载的安装包体积异常偏小（<1MB），可能被网络拦截，请重试或用浏览器手动下载".to_string());
+    }
+
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateDownloadProgress {
+            stage: "installing".to_string(),
+            downloaded,
+            total: if total > 0 { total } else { downloaded },
+            percent: 100,
+            message: "下载完成！正在自动退出旧版、静默覆盖安装并重新启动...".to_string(),
+        },
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe = std::env::current_exe().unwrap_or_else(|_| {
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            PathBuf::from(local).join("JY Studio").join("jy-studio-app.exe")
+        });
+        let bat_path = std::env::temp_dir().join("jy_studio_auto_update.bat");
+        let setup_str = target_file.to_string_lossy();
+        let exe_str = current_exe.to_string_lossy();
+        // 使用纯 ASCII 批处理：等待旧进程退出 -> 静默覆盖安装 (/S) -> 自动重启新版
+        let bat = format!(
+            "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n\"{setup_str}\" /S\r\nping 127.0.0.1 -n 2 >nul\r\nif exist \"%LOCALAPPDATA%\\JY Studio\\jy-studio-app.exe\" (\r\n  start \"\" \"%LOCALAPPDATA%\\JY Studio\\jy-studio-app.exe\"\r\n) else if exist \"{exe_str}\" (\r\n  start \"\" \"{exe_str}\"\r\n)\r\ndel /f /q \"{setup_str}\" >nul 2>&1\r\n"
+        );
+        fs::write(&bat_path, bat.as_bytes()).map_err(|e| format!("写入更新引导脚本失败: {e}"))?;
+        Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动自动安装失败: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let sh_path = std::env::temp_dir().join("jy_studio_auto_update.sh");
+        let dmg_str = target_file.to_string_lossy().replace('\'', "'\\''");
+        let sh = format!(
+            "#!/usr/bin/env bash\nsleep 2\nMNT=\"/tmp/jy_studio_upd_mnt_$$\"\nmkdir -p \"$MNT\"\nhdiutil attach '{dmg_str}' -nobrowse -quiet -mountpoint \"$MNT\"\nAPP_SRC=\"$(find \"$MNT\" -maxdepth 2 -name '*.app' | head -n 1)\"\nif [ -n \"$APP_SRC\" ] && [ -d \"$APP_SRC\" ]; then\n  rm -rf \"/Applications/JY Studio.app\"\n  cp -R \"$APP_SRC\" \"/Applications/JY Studio.app\"\n  xattr -cr \"/Applications/JY Studio.app\" || true\nfi\nhdiutil detach \"$MNT\" -quiet || true\nrm -rf \"$MNT\" '{dmg_str}' || true\nopen \"/Applications/JY Studio.app\" || true\n"
+        );
+        fs::write(&sh_path, sh.as_bytes()).map_err(|e| format!("写入 macOS 更新脚本失败: {e}"))?;
+        Command::new("/bin/bash")
+            .arg(&sh_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 macOS 自动安装失败: {e}"))?;
+    }
+
+    // 延迟 450ms 退出旧版，确保前端收到返回与最后一条进度事件
+    let app_for_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        app_for_exit.exit(0);
+    });
+
+    Ok("下载完成，正在自动覆盖安装并重启软件...".to_string())
+}
+
 #[tauri::command]
 async fn open_suno_window(app: AppHandle, url: Option<String>) -> Result<bool, String> {
     if let Some(existing) = app.get_webview_window("suno-studio") {
@@ -2381,6 +2543,7 @@ pub fn run() {
             save_app_settings,
             llm_chat,
             check_app_update,
+            download_and_install_update,
             open_suno_window,
             start_music_download_watch,
             stop_music_download_watch,

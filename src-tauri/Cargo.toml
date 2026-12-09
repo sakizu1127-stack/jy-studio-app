@@ -1,6 +1,6 @@
 [package]
 name = "jy-studio-app"
-version = "0.3.1"
+version = "0.3.2"
 description = "精鹰 AIGC 短剧全流程可视化工作台"
 authors = ["JY Studio"]
 edition = "2021"
