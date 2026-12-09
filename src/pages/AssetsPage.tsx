@@ -17,7 +17,13 @@ import {
   ChevronDown,
   Layers,
   Link2,
+  Loader2,
+  Maximize2,
+  ZoomIn,
+  ZoomOut,
+  X,
 } from "lucide-react";
+import type { NavTab } from "../components/Sidebar";
 import type { AssetVersionItem, CmdResult, FileItem, ManifestJob, ProjectSnapshot } from "../types/pipeline";
 import {
   archiveExtraAssetVersion,
@@ -29,6 +35,7 @@ import {
   pickFiles,
   readTextFile,
   switchAssetVersion,
+  syncCanvasAssetVersion,
   writeTextFile,
 } from "../services/tauri";
 
@@ -37,6 +44,11 @@ interface AssetsPageProps {
   onRefresh: () => Promise<void>;
   onRunScript: (title: string, script: string, args: string[]) => Promise<CmdResult>;
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
+  onBgTaskChange?: (
+    id: string,
+    task: { label: string; detail: string; targetTab: NavTab } | null
+  ) => void;
+  onNotify?: (msg: string) => void;
 }
 
 type AssetSubTab = "characters" | "scenes" | "props" | "sheets";
@@ -51,6 +63,14 @@ interface SubmittedTask {
   outputPath: string;
   statusText: string;
   modeTag: string;
+  state: "waiting" | "downloading" | "done" | "error";
+}
+
+interface PreviewImageTarget {
+  path: string;
+  mtime?: number;
+  title: string;
+  subtitle?: string;
 }
 
 function isCleanTopAsset(f: FileItem): boolean {
@@ -73,6 +93,8 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   onRefresh,
   onRunScript,
   onRunDreamina,
+  onBgTaskChange,
+  onNotify,
 }) => {
   const [subTab, setSubTab] = useState<AssetSubTab>("characters");
   const [selectedPromptId, setSelectedPromptId] = useState<string | null>(null);
@@ -93,6 +115,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const [tasks, setTasks] = useState<SubmittedTask[]>([]);
   const [promptFlash, setPromptFlash] = useState(false);
   const [versionBump, setVersionBump] = useState<number>(0);
+  const [previewImage, setPreviewImage] = useState<PreviewImageTarget | null>(null);
 
   const promptChipRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const flashTimerRef = useRef<number | null>(null);
@@ -140,6 +163,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     return map;
   }, [snapshot]);
 
+  // 注意：所有 React Hooks 必须在此条件返回之前声明！
   if (!snapshot || !snapshot.state) {
     return <div className="p-8 text-sm text-slate-400">请先在「总览驾驶舱」打开一个短剧项目。</div>;
   }
@@ -205,7 +229,6 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     setSelectedOutputPath(defaultOutPath);
     setSelectedSlotLabel(opts?.slotLabel || "");
 
-    // 质感板/三视图默认图生图（保持上游定妆照与质感板连线），其他默认按是否已有节点由用户选择
     if (resolvedKind === "board" || resolvedKind === "refined") {
       setGenMode("i2i");
     } else {
@@ -315,7 +338,160 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const rawUpstreamRefs = currentJob?.refs_saved || currentJob?.refs_expected || currentJob?.refs || [];
   const currentUpstreamRefs: string[] = Array.isArray(rawUpstreamRefs) ? rawUpstreamRefs.filter(Boolean) : [];
 
-  // 真闭环：支持「原地编辑画布原节点（保连线 + 累加画布版本）」或「新建画布节点」+ 多张抽卡
+  // 后台自动等待即梦出图 -> 自动下载入库并归档历史版本 -> 弹出完成提示（切页也不中断）
+  const handleWaitAndDownload = async (task: SubmittedTask) => {
+    const bgId = `asset_gen_${task.submitId}`;
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.submitId === task.submitId
+          ? { ...t, state: "waiting", statusText: "即梦云端生成中，完成后将自动下载入库..." }
+          : t
+      )
+    );
+    onBgTaskChange?.(bgId, {
+      label: `即梦生图 · ${task.assetId}`,
+      detail: "正在等待即梦出图，生成完毕后自动下载入库...",
+      targetTab: "assets",
+    });
+
+    try {
+      const waitRes = await onRunDreamina(`等待即梦出图：${task.assetId}`, [
+        "operation",
+        "wait",
+        task.submitId,
+        "--project-id",
+        task.projectId,
+        "--format",
+        "json",
+      ]);
+      if (!waitRes.ok) {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.submitId === task.submitId
+              ? { ...t, state: "error", statusText: "等待超时或失败，可点右侧重试下载" }
+              : t
+          )
+        );
+        onNotify?.(`⚠️ 「${task.label}」查询生图状态未完成，可点击重试下载或查看底部终端`);
+        return;
+      }
+
+      const parsed = JSON.parse(waitRes.stdout);
+      const resList: string[] = [];
+      if (Array.isArray(parsed?.data?.resources)) {
+        for (const item of parsed.data.resources) {
+          if (item?.resourceId) resList.push(String(item.resourceId));
+        }
+      }
+      if (resList.length === 0) {
+        const single =
+          parsed?.data?.resource?.resourceId ||
+          parsed?.data?.resourceId ||
+          "";
+        if (single) resList.push(String(single));
+      }
+      if (resList.length === 0) {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.submitId === task.submitId
+              ? { ...t, state: "error", statusText: "未解析到图片资源号，请看终端或点重试" }
+              : t
+          )
+        );
+        onNotify?.(`⚠️ 「${task.label}」已返回但未找到图片资源号，请查看底部终端`);
+        return;
+      }
+
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.submitId === task.submitId
+            ? { ...t, state: "downloading", statusText: "已生成完成，正在自动下载入库..." }
+            : t
+        )
+      );
+      onBgTaskChange?.(bgId, {
+        label: `自动入库 · ${task.assetId}`,
+        detail: `已生成 ${resList.length} 张图片，正在自动下载入库...`,
+        targetTab: "assets",
+      });
+
+      // 第 1 张：直接覆盖正式图并自动归档进 01_assets/_versions/
+      const dlFirst = await onRunDreamina(`自动下载成图：${task.assetId}`, [
+        "resource",
+        "download",
+        resList[0],
+        "--project-id",
+        task.projectId,
+        "--output",
+        task.outputPath,
+        "--format",
+        "json",
+      ]);
+
+      // 第 2..N 张：下载到临时路径并归档进版本选择器供挑选
+      let extraOk = 0;
+      for (let i = 1; i < resList.length; i++) {
+        const tempOut = task.outputPath.replace(/(\.[^.]+)$/, `.__cand_${i}$1`);
+        const dlExtra = await onRunDreamina(`自动下载候选图 #${i + 1}：${task.assetId}`, [
+          "resource",
+          "download",
+          resList[i],
+          "--project-id",
+          task.projectId,
+          "--output",
+          tempOut,
+          "--format",
+          "json",
+        ]);
+        if (dlExtra.ok) {
+          try {
+            await archiveExtraAssetVersion(task.outputPath, tempOut);
+            extraOk++;
+          } catch {}
+        }
+      }
+
+      if (dlFirst.ok) {
+        const totalSaved = 1 + extraOk;
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.submitId === task.submitId
+              ? {
+                  ...t,
+                  state: "done",
+                  statusText: `已自动下载入库 ${totalSaved} 张 ✓（可在卡片左上角切换版本）`,
+                }
+              : t
+          )
+        );
+        setVersionBump((v) => v + 1);
+        await onRefresh();
+        onNotify?.(`✨ 「${task.label}」已生成好并自动下载入库（共 ${totalSaved} 张）！`);
+      } else {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.submitId === task.submitId
+              ? { ...t, state: "error", statusText: "下载入库失败，请点右侧重试" }
+              : t
+          )
+        );
+        onNotify?.(`⚠️ 「${task.label}」下载入库失败，请在资产工坊点击重试`);
+      }
+    } catch {
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.submitId === task.submitId
+            ? { ...t, state: "error", statusText: "结果解析异常，请点右侧重试" }
+            : t
+        )
+      );
+      onNotify?.(`⚠️ 「${task.label}」自动下载解析异常，请展开底部终端查看`);
+    } finally {
+      onBgTaskChange?.(bgId, null);
+    }
+  };
+
+  // 真闭环：支持「原地编辑画布原节点（保连线 + 累加画布版本）」或「新建画布节点」+ 提交后自动后台等待并下载入库
   const handleSubmitDreaminaImage = async () => {
     if (!selectedPromptId || !promptDraft.trim()) return;
     setSubmittingGen(true);
@@ -402,7 +578,6 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         promptDraft.trim()
       );
 
-      // 图生图时保留上游连线引用（质感板/三视图用原 refs_saved；单资产 i2i 引用原节点）
       if (effectiveMode === "i2i") {
         const refsToBind =
           currentUpstreamRefs.length > 0
@@ -443,19 +618,20 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                 ? joinPath(snapshot.project_dir, "01_assets", "images", "characters")
                 : joinPath(snapshot.project_dir, "01_assets", "refined");
             const outPath = selectedOutputPath || joinPath(fallbackDir, `${selectedPromptId}.png`);
-            setTasks((prev) => [
-              {
-                assetId: selectedPromptId,
-                label: selectedSlotLabel ? `${selectedPromptId} (${selectedSlotLabel})` : selectedPromptId,
-                kind: genKind,
-                submitId,
-                projectId,
-                outputPath: outPath,
-                modeTag,
-                statusText: "已提交，点击右侧按钮等待并下载入版本库",
-              },
-              ...prev,
-            ]);
+            const newTask: SubmittedTask = {
+              assetId: selectedPromptId,
+              label: selectedSlotLabel ? `${selectedPromptId} (${selectedSlotLabel})` : selectedPromptId,
+              kind: genKind,
+              submitId,
+              projectId,
+              outputPath: outPath,
+              modeTag,
+              state: "waiting",
+              statusText: "即梦云端生成中，完成后将自动下载入库...",
+            };
+            setTasks((prev) => [newTask, ...prev]);
+            // 自动在后台轮询并在生成完成后自动下载入库 + 弹窗通知（不阻塞当前编辑）
+            void handleWaitAndDownload(newTask);
           }
         } catch {}
       }
@@ -464,191 +640,91 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     }
   };
 
-  // 等待任务完成：第 1 张下载并设为当前正式图（自动归档新版本）；多张抽卡时把其余张全部收入版本选择器！
-  const handleWaitAndDownload = async (task: SubmittedTask) => {
-    setTasks((prev) =>
-      prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "正在等待即梦出图..." } : t))
-    );
-    const waitRes = await onRunDreamina(`查询即梦任务：${task.assetId}`, [
-      "operation",
-      "wait",
-      task.submitId,
-      "--project-id",
-      task.projectId,
-      "--format",
-      "json",
-    ]);
-    if (!waitRes.ok) {
-      setTasks((prev) =>
-        prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "查询失败，请看底部终端" } : t))
-      );
-      return;
-    }
-
-    try {
-      const parsed = JSON.parse(waitRes.stdout);
-      const resList: string[] = [];
-      if (Array.isArray(parsed?.data?.resources)) {
-        for (const item of parsed.data.resources) {
-          if (item?.resourceId) resList.push(String(item.resourceId));
-        }
-      }
-      if (resList.length === 0) {
-        const single =
-          parsed?.data?.resource?.resourceId ||
-          parsed?.data?.resourceId ||
-          "";
-        if (single) resList.push(String(single));
-      }
-      if (resList.length === 0) {
-        setTasks((prev) =>
-          prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "已返回但未解析到资源号，请看终端" } : t))
-        );
-        return;
-      }
-
-      // 第 1 张：直接覆盖正式图并自动归档进 .versions/
-      const dlFirst = await onRunDreamina(`下载成图：${task.assetId}`, [
-        "resource",
-        "download",
-        resList[0],
-        "--project-id",
-        task.projectId,
-        "--output",
-        task.outputPath,
-        "--format",
-        "json",
-      ]);
-
-      // 第 2..N 张：下载到临时路径并归档进版本选择器供挑选
-      let extraOk = 0;
-      for (let i = 1; i < resList.length; i++) {
-        const tempOut = task.outputPath.replace(/(\.[^.]+)$/, `.__cand_${i}$1`);
-        const dlExtra = await onRunDreamina(`下载候选图 #${i + 1}：${task.assetId}`, [
-          "resource",
-          "download",
-          resList[i],
-          "--project-id",
-          task.projectId,
-          "--output",
-          tempOut,
-          "--format",
-          "json",
-        ]);
-        if (dlExtra.ok) {
-          try {
-            await archiveExtraAssetVersion(task.outputPath, tempOut);
-            extraOk++;
-          } catch {}
-        }
-      }
-
-      setTasks((prev) =>
-        prev.map((t) =>
-          t.submitId === task.submitId
-            ? {
-                ...t,
-                statusText: dlFirst.ok
-                  ? `已入库 ${1 + extraOk} 张 ✓（可在卡片左上角切换版本）`
-                  : "下载失败，请查看终端",
-              }
-            : t
-        )
-      );
-      if (dlFirst.ok) {
-        setVersionBump((v) => v + 1);
-        await onRefresh();
-      }
-    } catch {
-      setTasks((prev) =>
-        prev.map((t) => (t.submitId === task.submitId ? { ...t, statusText: "结果解析异常，请查看终端" } : t))
-      );
-    }
-  };
-
   return (
-    <div className="p-6 space-y-5 max-w-[1440px] mx-auto">
-      {/* 头部操作栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-bold text-white">资产工坊（阶段 1 – 阶段 5）</h1>
-          <p className="text-xs text-slate-400 mt-0.5">
-            点击任意场景、道具或人物三格中的单张图即可在右侧修改提示词并原地重绘（保画布连线），卡片左上角支持多版本随时对比切换。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleCreateCanvas}
-            className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white flex items-center gap-1.5"
-          >
-            <CloudUpload className="w-3.5 h-3.5" /> 创建/绑定即梦画布
-          </button>
-          <button
-            onClick={() => openInExplorer(joinPath(snapshot.project_dir, "01_assets"))}
-            className="px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5"
-          >
-            <FolderOpen className="w-3.5 h-3.5" /> 打开资产目录
-          </button>
-        </div>
-      </div>
-
-      {/* 子标签页与导入按钮（已移除冗余审图拼图页） */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {[
-            {
-              id: "characters",
-              label: `角色与精修对照 (${snapshot.files.characters.filter(isCleanTopAsset).length})`,
-              icon: <Users className="w-3.5 h-3.5" />,
-            },
-            {
-              id: "scenes",
-              label: `场景空景 (${snapshot.files.scenes.filter(isCleanTopAsset).length})`,
-              icon: <ImageIcon className="w-3.5 h-3.5" />,
-            },
-            {
-              id: "props",
-              label: `核心道具 (${snapshot.files.props.filter(isCleanTopAsset).length})`,
-              icon: <Package className="w-3.5 h-3.5" />,
-            },
-            {
-              id: "sheets",
-              label: `本地资产表 (${snapshot.files.sheets.length})`,
-              icon: <Table2 className="w-3.5 h-3.5" />,
-            },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => setSubTab(tab.id as AssetSubTab)}
-              className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition ${
-                subTab === tab.id
-                  ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
-                  : "text-slate-400 hover:text-white hover:bg-white/5"
-              }`}
-            >
-              {tab.icon} {tab.label}
-            </button>
-          ))}
-        </div>
-
-        {(subTab === "characters" || subTab === "scenes" || subTab === "props") && (
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => handleImportImage(subTab)}
-              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-200 flex items-center gap-1"
-            >
-              <Upload className="w-3 h-3 text-indigo-400" /> 导入本地成图
-            </button>
-            {subTab === "characters" && (
-              <button
-                onClick={() => handleImportImage("refined")}
-                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-emerald-300 flex items-center gap-1"
-              >
-                <Upload className="w-3 h-3" /> 导入精修三视图
-              </button>
-            )}
+    <div className="px-6 pb-6 max-w-[1440px] mx-auto">
+      {/* 顶部吸顶固定栏：下滑浏览长列表时始终固定在顶部，随时一键切换分类或导入成图 */}
+      <div className="sticky top-0 z-30 -mx-6 px-6 pt-4 pb-2.5 mb-5 bg-[#0d0f14]/95 backdrop-blur-md border-b border-white/10 shadow-lg shadow-black/30 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-bold text-white">资产工坊（阶段 1 – 阶段 5）</h1>
+            <p className="text-xs text-slate-400 mt-0.5">
+              点击任意图片即可在右侧修改提示词并原地生图（自动后台下载入库），左上角切换版本同步即梦画布，右下角可放大看高清细节。
+            </p>
           </div>
-        )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleCreateCanvas}
+              className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white flex items-center gap-1.5"
+            >
+              <CloudUpload className="w-3.5 h-3.5" /> 创建/绑定即梦画布
+            </button>
+            <button
+              onClick={() => openInExplorer(joinPath(snapshot.project_dir, "01_assets"))}
+              className="px-3 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1.5"
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> 打开资产目录
+            </button>
+          </div>
+        </div>
+
+        {/* 子标签页与导入按钮 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              {
+                id: "characters",
+                label: `角色与精修对照 (${snapshot.files.characters.filter(isCleanTopAsset).length})`,
+                icon: <Users className="w-3.5 h-3.5" />,
+              },
+              {
+                id: "scenes",
+                label: `场景空景 (${snapshot.files.scenes.filter(isCleanTopAsset).length})`,
+                icon: <ImageIcon className="w-3.5 h-3.5" />,
+              },
+              {
+                id: "props",
+                label: `核心道具 (${snapshot.files.props.filter(isCleanTopAsset).length})`,
+                icon: <Package className="w-3.5 h-3.5" />,
+              },
+              {
+                id: "sheets",
+                label: `本地资产表 (${snapshot.files.sheets.length})`,
+                icon: <Table2 className="w-3.5 h-3.5" />,
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setSubTab(tab.id as AssetSubTab)}
+                className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition ${
+                  subTab === tab.id
+                    ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
+                    : "text-slate-400 hover:text-white hover:bg-white/5"
+                }`}
+              >
+                {tab.icon} {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {(subTab === "characters" || subTab === "scenes" || subTab === "props") && (
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => handleImportImage(subTab)}
+                className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-200 flex items-center gap-1"
+              >
+                <Upload className="w-3 h-3 text-indigo-400" /> 导入本地成图
+              </button>
+              {subTab === "characters" && (
+                <button
+                  onClick={() => handleImportImage("refined")}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-emerald-300 flex items-center gap-1"
+                >
+                  <Upload className="w-3 h-3" /> 导入精修三视图
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
@@ -705,7 +781,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                           </div>
                         </div>
 
-                        {/* 原图 vs 质感板 vs 三视图：3 张图各自独立点选、独立提示词、独立多版本选择！ */}
+                        {/* 原图 vs 质感板 vs 三视图：3 张图各自独立点选、独立提示词、独立版本同步、右下角独立放大查看 */}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                           {/* 槽位 1：原始定妆照 (2:3) */}
                           <div
@@ -716,7 +792,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                                 chipId: charImg.stem,
                               })
                             }
-                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                            className={`group/slot rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
                               isBaseSel
                                 ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
                                 : "border-white/10 hover:border-indigo-400/50"
@@ -732,12 +808,26 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                               <img
                                 src={mediaUrl(charImg.path, charImg.mtime)}
                                 alt={charImg.name}
-                                className="w-full h-56 object-contain bg-black/60"
+                                className="w-full h-56 object-contain bg-black/60 rounded-b-lg"
                               />
                               <AssetVersionPicker
+                                projectDir={snapshot.project_dir}
+                                assetId={charImg.stem}
                                 filePath={charImg.path}
                                 refreshKey={`${charImg.mtime}_${versionBump}`}
                                 onSwitched={onRefresh}
+                                onBgTaskChange={onBgTaskChange}
+                                onNotify={onNotify}
+                              />
+                              <ImageZoomButton
+                                onClick={() =>
+                                  setPreviewImage({
+                                    path: charImg.path,
+                                    mtime: charImg.mtime,
+                                    title: `${charImg.stem} · 原始定妆照 (2:3)`,
+                                    subtitle: charImg.name,
+                                  })
+                                }
                               />
                             </div>
                           </div>
@@ -754,7 +844,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                                 chipId: charImg.stem,
                               })
                             }
-                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                            className={`group/slot rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
                               isBoardSel
                                 ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
                                 : "border-white/10 hover:border-indigo-400/50"
@@ -772,12 +862,26 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                                   <img
                                     src={mediaUrl(ref.board.path, ref.board.mtime)}
                                     alt={ref.board.name}
-                                    className="w-full h-56 object-contain bg-black/60"
+                                    className="w-full h-56 object-contain bg-black/60 rounded-b-lg"
                                   />
                                   <AssetVersionPicker
+                                    projectDir={snapshot.project_dir}
+                                    assetId={boardJobId}
                                     filePath={ref.board.path}
                                     refreshKey={`${ref.board.mtime}_${versionBump}`}
                                     onSwitched={onRefresh}
+                                    onBgTaskChange={onBgTaskChange}
+                                    onNotify={onNotify}
+                                  />
+                                  <ImageZoomButton
+                                    onClick={() =>
+                                      setPreviewImage({
+                                        path: ref.board!.path,
+                                        mtime: ref.board!.mtime,
+                                        title: `${charImg.stem} · 微距质感板 (4:3)`,
+                                        subtitle: ref.board!.name,
+                                      })
+                                    }
                                   />
                                 </>
                               ) : (
@@ -800,7 +904,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                                 chipId: charImg.stem,
                               })
                             }
-                            className={`rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
+                            className={`group/slot rounded-lg bg-black/40 border overflow-visible cursor-pointer transition-all active:scale-[0.985] ${
                               isSheetSel
                                 ? "border-cyan-400 ring-2 ring-cyan-400/40 shadow-[0_0_16px_rgba(34,211,238,0.2)]"
                                 : "border-white/10 hover:border-emerald-400/50"
@@ -818,12 +922,26 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                                   <img
                                     src={mediaUrl(ref.sheet.path, ref.sheet.mtime)}
                                     alt={ref.sheet.name}
-                                    className="w-full h-56 object-contain bg-black/60"
+                                    className="w-full h-56 object-contain bg-black/60 rounded-b-lg"
                                   />
                                   <AssetVersionPicker
+                                    projectDir={snapshot.project_dir}
+                                    assetId={sheetJobId}
                                     filePath={ref.sheet.path}
                                     refreshKey={`${ref.sheet.mtime}_${versionBump}`}
                                     onSwitched={onRefresh}
+                                    onBgTaskChange={onBgTaskChange}
+                                    onNotify={onNotify}
+                                  />
+                                  <ImageZoomButton
+                                    onClick={() =>
+                                      setPreviewImage({
+                                        path: ref.sheet!.path,
+                                        mtime: ref.sheet!.mtime,
+                                        title: `${charImg.stem} · 精修三视图 (16:9)`,
+                                        subtitle: ref.sheet!.name,
+                                      })
+                                    }
                                   />
                                 </>
                               ) : (
@@ -843,6 +961,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
           {subTab === "scenes" && (
             <MediaGrid
+              projectDir={snapshot.project_dir}
               items={snapshot.files.scenes.filter(isCleanTopAsset)}
               selectedId={selectedPromptId}
               versionBump={versionBump}
@@ -853,11 +972,22 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
               }
               onRedo={handleMarkRedo}
               onSwitched={onRefresh}
+              onPreview={(item) =>
+                setPreviewImage({
+                  path: item.path,
+                  mtime: item.mtime,
+                  title: `${item.stem} · 场景空景 (21:9)`,
+                  subtitle: item.name,
+                })
+              }
+              onBgTaskChange={onBgTaskChange}
+              onNotify={onNotify}
             />
           )}
 
           {subTab === "props" && (
             <MediaGrid
+              projectDir={snapshot.project_dir}
               items={snapshot.files.props.filter(isCleanTopAsset)}
               selectedId={selectedPromptId}
               versionBump={versionBump}
@@ -868,6 +998,16 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
               }
               onRedo={handleMarkRedo}
               onSwitched={onRefresh}
+              onPreview={(item) =>
+                setPreviewImage({
+                  path: item.path,
+                  mtime: item.mtime,
+                  title: `${item.stem} · 核心道具 (1:1)`,
+                  subtitle: item.name,
+                })
+              }
+              onBgTaskChange={onBgTaskChange}
+              onNotify={onNotify}
             />
           )}
 
@@ -913,9 +1053,9 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           )}
         </div>
 
-        {/* 右侧：提示词库 + 一键即梦原地生图控制台 */}
+        {/* 右侧：提示词库 + 一键即梦原地生图控制台（紧贴顶部吸顶栏下方） */}
         <div
-          className={`rounded-2xl bg-[#141822] border p-4 flex flex-col gap-3 h-[calc(100vh-220px)] sticky top-6 transition-all duration-300 ${
+          className={`rounded-2xl bg-[#141822] border p-4 flex flex-col gap-3 h-[calc(100vh-215px)] sticky top-[118px] transition-all duration-300 ${
             promptFlash
               ? "border-cyan-400/80 ring-2 ring-cyan-400/35 shadow-[0_0_24px_rgba(34,211,238,0.2)]"
               : "border-white/10"
@@ -1001,14 +1141,13 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
               value={promptDraft}
               onChange={(e) => setPromptDraft(e.target.value)}
               disabled={!selectedPromptId}
-              placeholder="在此输入生图提示词，支持原地替换画布原节点并保连线..."
+              placeholder="在此输入生图提示词，提交后将自动后台等待出图并自动下载入库..."
               className="flex-1 w-full rounded-xl bg-[#0b0e15] border border-white/10 p-3 text-xs font-mono text-slate-200 leading-relaxed resize-none focus:outline-none focus:border-indigo-400 disabled:opacity-50"
             />
           </div>
 
-          {/* 即梦直连生图操作条（支持原地替换原节点保连线 + t2i/i2i + 多张抽卡） */}
+          {/* 即梦直连生图操作条（支持原地替换原节点保连线 + t2i/i2i + 多张抽卡 + 自动下载入库） */}
           <div className="pt-2 border-t border-white/10 space-y-2">
-            {/* 原地替换节点 / 生图模式 / 出图张数 */}
             <div className="rounded-lg bg-[#0b0e15] border border-white/10 p-2 space-y-1.5 text-[11px]">
               <div className="flex items-center justify-between gap-2">
                 <label
@@ -1070,7 +1209,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                   </button>
                 </div>
                 <span className="text-[10px] text-slate-500 truncate">
-                  {genCount > 1 ? "多张自动进左上角版本选择" : "旧图自动存为历史版本"}
+                  生成好自动下载入库并提示
                 </span>
               </div>
             </div>
@@ -1110,14 +1249,36 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
                           {task.modeTag}
                         </span>
                       </div>
-                      <div className="text-[10px] text-slate-400 truncate">{task.statusText}</div>
+                      <div
+                        className={`text-[10px] truncate ${
+                          task.state === "done"
+                            ? "text-emerald-300"
+                            : task.state === "error"
+                            ? "text-rose-300"
+                            : "text-cyan-300"
+                        }`}
+                      >
+                        {task.statusText}
+                      </div>
                     </div>
-                    <button
-                      onClick={() => handleWaitAndDownload(task)}
-                      className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/30 text-emerald-200 flex items-center gap-1 shrink-0"
-                    >
-                      <Download className="w-3 h-3" /> 查询并下载
-                    </button>
+
+                    {task.state === "waiting" || task.state === "downloading" ? (
+                      <span className="px-2 py-1 rounded bg-cyan-500/15 border border-cyan-400/30 text-cyan-200 flex items-center gap-1 shrink-0 text-[10px]">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        {task.state === "downloading" ? "入库中..." : "生成中..."}
+                      </span>
+                    ) : task.state === "done" ? (
+                      <span className="px-2 py-1 rounded bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 flex items-center gap-1 shrink-0 text-[10px]">
+                        <CheckCircle2 className="w-3 h-3" /> 已自动入库
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => handleWaitAndDownload(task)}
+                        className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 flex items-center gap-1 shrink-0 text-[10px]"
+                      >
+                        <Download className="w-3 h-3" /> 重试下载
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1125,19 +1286,200 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
           </div>
         </div>
       </div>
+
+      {/* 高清大图查看灯箱（支持滚轮无级缩放、拖拽平移看细节、双击复位、ESC 关闭） */}
+      {previewImage && (
+        <ImageLightboxModal
+          target={previewImage}
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
     </div>
   );
 };
 
-/* 卡片左上角「可选择」多版本切换器（类似即梦画布的 2 v 版本切换，随时回滚与对比） */
+/* 每张资产图片画面右下角的「放大查看」按钮 */
+const ImageZoomButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
+  <button
+    type="button"
+    onClick={(e) => {
+      e.stopPropagation();
+      onClick();
+    }}
+    title="放大查看高清原图（支持滚轮缩放与拖拽看细节）"
+    className="absolute bottom-2 right-2 z-20 p-1.5 rounded-lg bg-black/65 hover:bg-indigo-600/95 text-slate-200 hover:text-white border border-white/20 backdrop-blur-md shadow-md transition-all opacity-85 hover:opacity-100 hover:scale-105"
+  >
+    <Maximize2 className="w-3.5 h-3.5" />
+  </button>
+);
+
+/* 全屏高清图片放大查看器 */
+const ImageLightboxModal: React.FC<{
+  target: PreviewImageTarget;
+  onClose: () => void;
+}> = ({ target, onClose }) => {
+  const [scale, setScale] = useState<number>(1);
+  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState<boolean>(false);
+  const dragStartRef = useRef<{ x: number; y: number; ox: number; oy: number }>({
+    x: 0,
+    y: 0,
+    ox: 0,
+    oy: 0,
+  });
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const clampScale = (next: number) => Math.min(6, Math.max(0.5, Number(next.toFixed(2))));
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.2 : -0.2;
+    setScale((prev) => {
+      const next = clampScale(prev + delta);
+      if (next <= 1) setOffset({ x: 0, y: 0 });
+      return next;
+    });
+  };
+
+  const resetView = () => {
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+  };
+
+  return (
+    <div
+      onClick={onClose}
+      onWheel={handleWheel}
+      className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col select-none"
+    >
+      {/* 顶部控制栏 */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="shrink-0 px-5 py-3 bg-[#111520]/90 border-b border-white/10 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-white truncate">{target.title}</div>
+          {target.subtitle && (
+            <div className="text-[11px] font-mono text-slate-400 truncate">
+              {target.subtitle} · 滚轮缩放 / 按住拖拽平移 / 双击复位
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setScale((s) => clampScale(s - 0.25))}
+            className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200"
+            title="缩小"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <span className="px-2 py-1 rounded bg-black/50 border border-white/10 text-xs font-mono text-cyan-200 min-w-[56px] text-center">
+            {Math.round(scale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setScale((s) => clampScale(s + 0.25))}
+            className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200"
+            title="放大"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={resetView}
+            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-slate-200"
+          >
+            1:1 复位
+          </button>
+          <button
+            type="button"
+            onClick={() => openInExplorer(target.path)}
+            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-slate-200 flex items-center gap-1"
+          >
+            <FolderOpen className="w-3.5 h-3.5" /> 定位文件
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 text-rose-200"
+            title="关闭 (ESC)"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* 主画布预览区 */}
+      <div
+        className={`flex-1 overflow-hidden flex items-center justify-center p-6 ${
+          dragging ? "cursor-grabbing" : scale > 1 ? "cursor-grab" : "cursor-zoom-out"
+        }`}
+        onMouseMove={(e) => {
+          if (!dragging) return;
+          setOffset({
+            x: dragStartRef.current.ox + (e.clientX - dragStartRef.current.x),
+            y: dragStartRef.current.oy + (e.clientY - dragStartRef.current.y),
+          });
+        }}
+        onMouseUp={() => setDragging(false)}
+        onMouseLeave={() => setDragging(false)}
+      >
+        <img
+          src={mediaUrl(target.path, target.mtime)}
+          alt={target.title}
+          draggable={false}
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            resetView();
+          }}
+          onMouseDown={(e) => {
+            e.stopPropagation();
+            setDragging(true);
+            dragStartRef.current = {
+              x: e.clientX,
+              y: e.clientY,
+              ox: offset.x,
+              oy: offset.y,
+            };
+          }}
+          style={{
+            transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
+            transition: dragging ? "none" : "transform 120ms ease-out",
+          }}
+          className="max-w-full max-h-full object-contain rounded-lg shadow-2xl"
+        />
+      </div>
+    </div>
+  );
+};
+
+/* 卡片左上角「可选择」多版本切换器（切换后自动 0 积分同步更新即梦画布节点与上下游连线） */
 const AssetVersionPicker: React.FC<{
+  projectDir: string;
+  assetId: string;
   filePath: string;
   refreshKey: string;
   onSwitched: () => Promise<void>;
-}> = ({ filePath, refreshKey, onSwitched }) => {
+  onBgTaskChange?: (
+    id: string,
+    task: { label: string; detail: string; targetTab: NavTab } | null
+  ) => void;
+  onNotify?: (msg: string) => void;
+}> = ({ projectDir, assetId, filePath, refreshKey, onSwitched, onBgTaskChange, onNotify }) => {
   const [versions, setVersions] = useState<AssetVersionItem[]>([]);
   const [open, setOpen] = useState(false);
   const [switching, setSwitching] = useState(false);
+  const [syncingCanvas, setSyncingCanvas] = useState(false);
   const boxRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1169,17 +1511,43 @@ const AssetVersionPicker: React.FC<{
   const hasMulti = versions.length > 1;
 
   const handleSelect = async (ver: AssetVersionItem) => {
-    if (ver.is_active || switching) {
+    if (ver.is_active || switching || syncingCanvas) {
       setOpen(false);
       return;
     }
     setSwitching(true);
     try {
+      // 1. 先立即切换本地正式生效图并刷新界面
       await switchAssetVersion(filePath, ver.path);
       const latest = await listAssetVersions(filePath);
       setVersions(latest);
       setOpen(false);
       await onSwitched();
+
+      // 2. 自动 0 积分将即梦画布上的对应节点同步切换为所选版本，并保留全部上下游连线
+      setSyncingCanvas(true);
+      const bgId = `canvas_ver_sync_${assetId}`;
+      onBgTaskChange?.(bgId, {
+        label: `同步即梦画布 · ${assetId}`,
+        detail: `正在将画布节点切换至 ${ver.label} 并无损重连上下游...`,
+        targetTab: "assets",
+      });
+      try {
+        const res = await syncCanvasAssetVersion(projectDir, filePath, assetId);
+        await onSwitched();
+        if (res.skipped) {
+          onNotify?.(`已切换「${assetId}」至 ${ver.label}（${res.reason || "未绑定即梦画布节点"}）`);
+        } else {
+          onNotify?.(
+            `✅ 「${assetId}」已切换至 ${ver.label}，即梦画布节点已同步更新（保连线 ${res.relinked_count ?? 0} 条 · 0积分）`
+          );
+        }
+      } catch (err) {
+        onNotify?.(`本地已切换至 ${ver.label}，但即梦画布同步失败：${String(err)}`);
+      } finally {
+        onBgTaskChange?.(bgId, null);
+        setSyncingCanvas(false);
+      }
     } finally {
       setSwitching(false);
     }
@@ -1194,32 +1562,39 @@ const AssetVersionPicker: React.FC<{
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        title="切换此资产的历史生成版本（选中即设为当前正式生效图）"
+        title="切换此资产的历史版本（选中后自动同步更新即梦画布对应节点并保留连线）"
         className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold flex items-center gap-1 backdrop-blur-md border shadow-md transition ${
-          hasMulti
+          syncingCanvas
+            ? "bg-cyan-600/90 text-white border-cyan-300/70"
+            : hasMulti
             ? "bg-indigo-600/90 hover:bg-indigo-500 text-white border-indigo-300/60"
             : "bg-black/65 hover:bg-black/80 text-slate-200 border-white/20"
         }`}
       >
-        <Layers className="w-2.5 h-2.5" />
+        {syncingCanvas ? (
+          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+        ) : (
+          <Layers className="w-2.5 h-2.5" />
+        )}
         <span>
-          {active.label}
-          {hasMulti ? ` / 共${versions.length}版` : ""}
+          {syncingCanvas
+            ? `${active.label} · 同步画布...`
+            : `${active.label}${hasMulti ? ` / 共${versions.length}版` : ""}`}
         </span>
         <ChevronDown className={`w-2.5 h-2.5 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
 
       {open && (
-        <div className="mt-1.5 w-52 rounded-xl bg-[#111520]/95 backdrop-blur-md border border-white/15 shadow-2xl p-1.5 space-y-1 max-h-64 overflow-y-auto">
+        <div className="mt-1.5 w-56 rounded-xl bg-[#111520]/95 backdrop-blur-md border border-white/15 shadow-2xl p-1.5 space-y-1 max-h-64 overflow-y-auto">
           <div className="px-2 py-1 text-[10px] text-slate-400 border-b border-white/10 flex items-center justify-between">
-            <span>选择正式生效版本</span>
-            <span className="font-mono">{versions.length} 个版本</span>
+            <span>选择版本（同步即梦画布）</span>
+            <span className="font-mono">{versions.length} 版</span>
           </div>
           {[...versions].reverse().map((ver) => (
             <button
               key={ver.path}
               type="button"
-              disabled={switching}
+              disabled={switching || syncingCanvas}
               onClick={() => handleSelect(ver)}
               className={`w-full p-1.5 rounded-lg flex items-center gap-2 text-left transition ${
                 ver.is_active
@@ -1260,6 +1635,7 @@ const EmptyHint: React.FC<{ text: string }> = ({ text }) => (
 );
 
 const MediaGrid: React.FC<{
+  projectDir: string;
   items: FileItem[];
   selectedId?: string | null;
   versionBump: number;
@@ -1268,7 +1644,26 @@ const MediaGrid: React.FC<{
   onEditPrompt: (item: FileItem) => void;
   onRedo: (id: string) => void;
   onSwitched: () => Promise<void>;
-}> = ({ items, selectedId, versionBump, emptyText, aspectClass, onEditPrompt, onRedo, onSwitched }) => {
+  onPreview: (item: FileItem) => void;
+  onBgTaskChange?: (
+    id: string,
+    task: { label: string; detail: string; targetTab: NavTab } | null
+  ) => void;
+  onNotify?: (msg: string) => void;
+}> = ({
+  projectDir,
+  items,
+  selectedId,
+  versionBump,
+  emptyText,
+  aspectClass,
+  onEditPrompt,
+  onRedo,
+  onSwitched,
+  onPreview,
+  onBgTaskChange,
+  onNotify,
+}) => {
   if (items.length === 0) return <EmptyHint text={emptyText} />;
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1290,11 +1685,15 @@ const MediaGrid: React.FC<{
                 alt={item.name}
                 className="w-full h-full object-contain rounded-t-xl transition-transform duration-300 group-hover:scale-[1.02]"
               />
-              {/* 卡片左上角多版本选择器 */}
+              {/* 卡片左上角多版本选择器（自动同步即梦画布） */}
               <AssetVersionPicker
+                projectDir={projectDir}
+                assetId={item.stem}
                 filePath={item.path}
                 refreshKey={`${item.mtime}_${versionBump}`}
                 onSwitched={onSwitched}
+                onBgTaskChange={onBgTaskChange}
+                onNotify={onNotify}
               />
               {isSelected ? (
                 <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/90 text-slate-950 shadow-md">
@@ -1305,6 +1704,8 @@ const MediaGrid: React.FC<{
                   点击编辑提示词
                 </span>
               )}
+              {/* 画面右下角放大查看按钮 */}
+              <ImageZoomButton onClick={() => onPreview(item)} />
             </div>
             <div className="p-3 flex items-center justify-between gap-2">
               <div className="min-w-0">

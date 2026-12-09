@@ -231,3 +231,27 @@ export async function archiveExtraAssetVersion(filePath: string, tempPath: strin
   return await invoke<boolean>("archive_extra_asset_version", { filePath, tempPath });
 }
 
+export interface CanvasVersionSyncResult {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  old_node_id?: string;
+  new_node_id?: string;
+  resource_id?: string;
+  relinked_count?: number;
+  deleted_old?: boolean;
+  updated_prompt_files?: number;
+}
+
+export async function syncCanvasAssetVersion(
+  projectDir: string,
+  filePath: string,
+  assetId?: string
+): Promise<CanvasVersionSyncResult> {
+  return await invoke<CanvasVersionSyncResult>("sync_canvas_asset_version", {
+    projectDir,
+    filePath,
+    assetId: assetId ?? null,
+  });
+}
+

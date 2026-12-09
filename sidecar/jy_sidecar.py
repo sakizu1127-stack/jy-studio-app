@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import csv
 import glob
+import hashlib
 import io
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -468,6 +470,280 @@ def cmd_render_480p(project_dir_str: str) -> int:
     return 0
 
 
+def _run_dreamina_json(bin_path: str, args: list[str]) -> tuple[int, dict, str]:
+    cmd = [bin_path] + args + ["--non-interactive", "--format", "json"]
+    creationflags = 0x08000000 if sys.platform.startswith("win") else 0
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+    )
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    parsed = {}
+    for candidate in (raw_out, raw_err):
+        if candidate.startswith("{"):
+            try:
+                parsed = json.loads(candidate)
+                break
+            except Exception:
+                pass
+    return proc.returncode, parsed, (raw_err or raw_out)
+
+
+def cmd_sync_canvas_version(project_dir: str, file_path: str, dreamina_bin: str, asset_id: str = "") -> int:
+    proj = Path(project_dir).resolve()
+    target_file = Path(file_path).resolve()
+    if not target_file.is_file():
+        print(json.dumps({"ok": False, "error": f"图片文件不存在: {target_file}"}, ensure_ascii=False))
+        return 1
+
+    state_file = proj / "state" / "pipeline_state.json"
+    manifest_file = proj / "state" / "manifest.json"
+    if not state_file.is_file() or not manifest_file.is_file():
+        print(json.dumps({"ok": True, "skipped": True, "reason": "项目尚未初始化状态或任务账本"}, ensure_ascii=False))
+        return 0
+
+    state = safe_read_json(state_file) or {}
+    project_id = ((state.get("canvas") or {}).get("project_id") or "").strip()
+    if not project_id:
+        print(json.dumps({"ok": True, "skipped": True, "reason": "项目尚未绑定即梦画布"}, ensure_ascii=False))
+        return 0
+
+    manifest = safe_read_json(manifest_file) or {}
+    raw_jobs = manifest.get("jobs")
+    jobs_list = raw_jobs if isinstance(raw_jobs, list) else list((raw_jobs or {}).values())
+
+    target_name = target_file.name.lower()
+    target_stem = target_file.stem
+    try:
+        rel_target = target_file.relative_to(proj).as_posix().lower()
+    except Exception:
+        rel_target = target_file.as_posix().lower()
+
+    inferred_id = asset_id.strip()
+    if not inferred_id and "/refined/" in rel_target:
+        clean_base = re.sub(r"(_TEX_BOARD.*|_REFINED_INSET.*|\.board$|\.sheet$)", "", target_stem, flags=re.IGNORECASE)
+        if "tex_board" in target_name or target_name.endswith(".board.png") or target_name.endswith(".board.jpg"):
+            inferred_id = f"{clean_base}.board"
+        else:
+            inferred_id = f"{clean_base}.sheet"
+
+    matched_job = None
+    # 第一轮：优先精确匹配 asset_id / inferred_id 或精确相对路径
+    for j in jobs_list:
+        if not isinstance(j, dict):
+            continue
+        jid = str(j.get("id") or "")
+        jfile = str(j.get("file") or "").replace("\\", "/").lower()
+        if (inferred_id and jid == inferred_id) or (jfile and jfile == rel_target):
+            matched_job = j
+            break
+
+    # 第二轮：回退按文件名或 stem 匹配
+    if not matched_job:
+        for j in jobs_list:
+            if not isinstance(j, dict):
+                continue
+            jid = str(j.get("id") or "")
+            jfile = str(j.get("file") or "").replace("\\", "/")
+            if (jfile and Path(jfile).name.lower() == target_name) or jid == target_stem:
+                matched_job = j
+                break
+
+    if not matched_job or not matched_job.get("node_id"):
+        print(json.dumps({"ok": True, "skipped": True, "reason": "该资产尚未绑定即梦画布节点"}, ensure_ascii=False))
+        return 0
+
+    old_node_id = str(matched_job["node_id"]).strip()
+
+    # 1. 查询原节点坐标、生成配置与下游连线
+    rc, show_data, err_msg = _run_dreamina_json(
+        dreamina_bin,
+        ["node", "show", "--node-id", old_node_id, "--project-id", project_id],
+    )
+    nodes = ((show_data.get("data") or {}).get("nodes") or [])
+    if rc != 0 or not nodes or nodes[0].get("result") != "FOUND":
+        print(json.dumps({"ok": False, "error": f"读取原画布节点 {old_node_id} 失败: {err_msg}"}, ensure_ascii=False))
+        return 1
+
+    old_node = nodes[0].get("node") or {}
+    layout = old_node.get("layout") or {}
+    pos_x = layout.get("x", 0)
+    pos_y = layout.get("y", 0)
+    title = old_node.get("title") or matched_job.get("id") or target_stem
+    gen = old_node.get("generation") or {}
+    downstream_ids = [str(x) for x in (old_node.get("downstreamNodeIds") or []) if x]
+
+    # 2. 0 积分上传当前选中的本地版本图片为项目资源
+    rc_up, up_data, err_up = _run_dreamina_json(
+        dreamina_bin,
+        ["resource", "upload", "--project-id", project_id, "--file", str(target_file), "--name", str(title)],
+    )
+    new_res_id = ((up_data.get("data") or {}).get("resourceId") or "").strip()
+    if rc_up != 0 or not new_res_id:
+        print(json.dumps({"ok": False, "error": f"上传所选版本到即梦画布失败: {err_up}"}, ensure_ascii=False))
+        return 1
+
+    # 3. 0 积分在原坐标 (x, y) 创建带该主选图片的节点（不传 --run，保留原提示词与上游引用）
+    base_create = [
+        "node", "create", "image",
+        "--project-id", project_id,
+        "--title", str(title),
+        "--x", str(pos_x),
+        "--y", str(pos_y),
+        "--import-kind", "local_upload",
+        "--resource-id", new_res_id,
+    ]
+    full_create = list(base_create)
+    if gen.get("mode") and gen.get("prompt"):
+        full_create += ["--mode", str(gen["mode"]), "--prompt", str(gen["prompt"])]
+        if gen.get("model"):
+            full_create += ["--model", str(gen["model"])]
+        if gen.get("ratio"):
+            full_create += ["--ratio", str(gen["ratio"])]
+        if gen.get("resolution"):
+            full_create += ["--resolution", str(gen["resolution"])]
+        for ref_item in (gen.get("references") or []):
+            rk = ref_item.get("kind") or "node"
+            rid = ref_item.get("id")
+            if rid and rk in ("node", "res"):
+                full_create += ["--ref", f"{rk}:{rid}"]
+
+    rc_cr, cr_data, err_cr = _run_dreamina_json(dreamina_bin, full_create)
+    if rc_cr != 0:
+        rc_cr, cr_data, err_cr = _run_dreamina_json(dreamina_bin, base_create)
+    new_node_id = (((cr_data.get("data") or {}).get("node") or {}).get("nodeId") or "").strip()
+    if rc_cr != 0 or not new_node_id:
+        print(json.dumps({"ok": False, "error": f"创建同步画布节点失败: {err_cr}"}, ensure_ascii=False))
+        return 1
+
+    # 4. 0 积分自动重连全部下游节点（不传 --run）
+    relinked = []
+    relink_failed = []
+    for down_id in downstream_ids:
+        rc_d, d_show, _ = _run_dreamina_json(
+            dreamina_bin,
+            ["node", "show", "--node-id", down_id, "--project-id", project_id],
+        )
+        dnodes = ((d_show.get("data") or {}).get("nodes") or [])
+        if rc_d != 0 or not dnodes or dnodes[0].get("result") != "FOUND":
+            relink_failed.append(down_id)
+            continue
+        dnode = dnodes[0].get("node") or {}
+        dtype = dnode.get("type")
+        dgen = dnode.get("generation") or {}
+        if dtype not in ("image", "video") or not dgen.get("mode"):
+            continue
+        old_token = f"{{{{node:{old_node_id}}}}}"
+        new_token = f"{{{{node:{new_node_id}}}}}"
+        new_prompt = str(dgen.get("prompt") or "").replace(old_token, new_token)
+
+        edit_args = [
+            "node", "edit", dtype,
+            "--node-id", down_id,
+            "--project-id", project_id,
+            "--mode", str(dgen["mode"]),
+            "--prompt", new_prompt,
+        ]
+        if dgen.get("model"):
+            edit_args += ["--model", str(dgen["model"])]
+        if dgen.get("ratio"):
+            edit_args += ["--ratio", str(dgen["ratio"])]
+        if dtype == "image" and dgen.get("resolution"):
+            edit_args += ["--resolution", str(dgen["resolution"])]
+        if dtype == "video" and dgen.get("durationSeconds"):
+            edit_args += ["--duration", str(dgen["durationSeconds"])]
+
+        for ref_item in (dgen.get("references") or []):
+            rk = ref_item.get("kind") or "node"
+            rid = str(ref_item.get("id") or "")
+            if not rid or rk not in ("node", "res"):
+                continue
+            if rk == "node" and rid == old_node_id:
+                rid = new_node_id
+            edit_args += ["--ref", f"{rk}:{rid}"]
+
+        rc_ed, _, _ = _run_dreamina_json(dreamina_bin, edit_args)
+        if rc_ed == 0:
+            relinked.append(down_id)
+        else:
+            relink_failed.append(down_id)
+
+    # 5. 所有下游重连无失败时，按官方两步确认删除旧节点，保持画布整洁
+    deleted_old = False
+    if not relink_failed:
+        rc_q, q_data, _ = _run_dreamina_json(
+            dreamina_bin,
+            ["node", "delete", "--project-id", project_id, "--node-id", old_node_id],
+        )
+        upd_id = (
+            ((q_data.get("error") or {}).get("deletionConfirmation") or {}).get("updateId")
+            or ((q_data.get("deletionConfirmation") or {}).get("updateId"))
+            or ((q_data.get("data") or {}).get("updateId"))
+            or ""
+        )
+        if upd_id:
+            rc_cf, cf_data, _ = _run_dreamina_json(
+                dreamina_bin,
+                ["node", "delete", "confirm", "--project-id", project_id, "--node-id", old_node_id, "--update-id", upd_id],
+            )
+            del_token = ((cf_data.get("data") or {}).get("deleteConfirmationToken") or "").strip()
+            if rc_cf == 0 and del_token:
+                rc_del, _, _ = _run_dreamina_json(
+                    dreamina_bin,
+                    ["node", "delete", "--project-id", project_id, "--node-id", old_node_id, "--update-id", upd_id, "--delete-token", del_token],
+                )
+                deleted_old = (rc_del == 0)
+
+    # 6. 同步更新本地 manifest.json 与提示词文本中的节点引用
+    matched_job["node_id"] = new_node_id
+    matched_job["resource_id"] = new_res_id
+    try:
+        st = target_file.stat()
+        matched_job["file_size"] = st.st_size
+        matched_job["file_mtime"] = st.st_mtime
+        matched_job["sha256"] = hashlib.sha256(target_file.read_bytes()).hexdigest()
+    except Exception:
+        pass
+    for j in jobs_list:
+        if not isinstance(j, dict):
+            continue
+        for rk in ("refs_expected", "refs_saved", "refs"):
+            arr = j.get(rk)
+            if isinstance(arr, list):
+                j[rk] = [new_node_id if x == old_node_id else x for x in arr]
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    updated_files = 0
+    for sub in ("01_assets/prompts", "01_assets/refined", "03_video/prompts", "03_video/work"):
+        sdir = proj / sub
+        if not sdir.is_dir():
+            continue
+        for tf in sdir.glob("*.txt"):
+            try:
+                txt = tf.read_text(encoding="utf-8")
+                if old_node_id in txt:
+                    tf.write_text(txt.replace(old_node_id, new_node_id), encoding="utf-8")
+                    updated_files += 1
+            except Exception:
+                pass
+
+    print(json.dumps({
+        "ok": True,
+        "old_node_id": old_node_id,
+        "new_node_id": new_node_id,
+        "resource_id": new_res_id,
+        "relinked_count": len(relinked),
+        "deleted_old": deleted_old,
+        "updated_prompt_files": updated_files,
+    }, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "error": "缺少命令参数"}, ensure_ascii=False))
@@ -496,6 +772,12 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": "缺少 Skill 名称"}, ensure_ascii=False))
             return 2
         return cmd_read_skill(rest[0])
+
+    if cmd == "sync-canvas-version":
+        if len(rest) < 3:
+            print(json.dumps({"ok": False, "error": "参数不足: sync-canvas-version <project_dir> <file_path> <dreamina_bin> [asset_id]"}, ensure_ascii=False))
+            return 2
+        return cmd_sync_canvas_version(rest[0], rest[1], rest[2], rest[3] if len(rest) > 3 else "")
 
     if cmd in ALLOWED_SCRIPTS:
         sdir = scripts_dir()

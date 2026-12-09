@@ -598,6 +598,53 @@ fn archive_extra_asset_version(file_path: String, temp_path: String) -> Result<b
 }
 
 #[tauri::command]
+async fn sync_canvas_asset_version(
+    app: AppHandle,
+    project_dir: String,
+    file_path: String,
+    asset_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let (prog, mut args) = resolve_sidecar(&app, &settings)?;
+    let dreamina_bin = resolve_dreamina(&app, &settings);
+    args.push("sync-canvas-version".to_string());
+    args.push(project_dir.clone());
+    args.push(file_path);
+    args.push(dreamina_bin);
+    if let Some(aid) = asset_id {
+        if !aid.trim().is_empty() {
+            args.push(aid);
+        }
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        spawn_command_capture(&prog, &args, Some(project_dir.as_str()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let trimmed = res.stdout.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("同步即梦画布节点失败")
+                .to_string();
+            return Err(err);
+        }
+        return Ok(val);
+    }
+    if !res.ok {
+        let msg = if !res.stderr.trim().is_empty() {
+            res.stderr.trim().to_string()
+        } else {
+            res.stdout.trim().to_string()
+        };
+        return Err(format!("同步即梦画布失败: {msg}"));
+    }
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command]
 async fn run_dreamina_cli(
     app: AppHandle,
     args: Vec<String>,
@@ -2591,6 +2638,7 @@ pub fn run() {
             list_asset_versions,
             switch_asset_version,
             archive_extra_asset_version,
+            sync_canvas_asset_version,
             list_skills,
             read_skill,
             watch_project,

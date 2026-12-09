@@ -111,7 +111,8 @@ export const App: React.FC = () => {
 
   const pushToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4200);
+    const duration = msg.startsWith("✨") || msg.startsWith("✅") ? 5500 : 4200;
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), duration);
   }, []);
 
   const pushLog = useCallback((entry: Omit<LogEntry, "id" | "time">) => {
@@ -283,31 +284,32 @@ export const App: React.FC = () => {
           onChangeRunMode={handleChangeRunMode}
         />
 
-        <main className="flex-1 overflow-y-auto relative min-h-0">
-          {/* 全局后台任务进度条：切换任意页面 / 节点画布时任务持续运行且始终可见 */}
-          {Object.keys(bgTasks).length > 0 && (
-            <div className="sticky top-0 z-30 bg-[#121728]/95 backdrop-blur-md border-b border-violet-400/30 px-4 py-2 flex flex-wrap items-center justify-between gap-2 shadow-md">
-              <div className="flex flex-wrap items-center gap-3 min-w-0">
-                {Object.values(bgTasks).map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => {
-                      setViewCanvas(false);
-                      setActiveTab(t.targetTab);
-                    }}
-                    className="flex items-center gap-2 text-xs text-violet-100 hover:text-white transition text-left"
-                  >
-                    <Loader2 className="w-3.5 h-3.5 text-violet-400 animate-spin shrink-0" />
-                    <span className="font-semibold text-violet-200 shrink-0">{t.label}</span>
-                    <span className="text-slate-300 truncate max-w-[520px]">{t.detail}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/25 text-violet-200 shrink-0">
-                      后台运行中 · 点击查看
-                    </span>
-                  </button>
-                ))}
-              </div>
+        {/* 全局后台任务进度条：固定在 TopBar 下方，不遮挡各页面内部的吸顶导航栏 */}
+        {Object.keys(bgTasks).length > 0 && (
+          <div className="shrink-0 z-30 bg-[#121728]/95 backdrop-blur-md border-b border-violet-400/30 px-4 py-2 flex flex-wrap items-center justify-between gap-2 shadow-md">
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              {Object.values(bgTasks).map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => {
+                    setViewCanvas(false);
+                    setActiveTab(t.targetTab);
+                  }}
+                  className="flex items-center gap-2 text-xs text-violet-100 hover:text-white transition text-left"
+                >
+                  <Loader2 className="w-3.5 h-3.5 text-violet-400 animate-spin shrink-0" />
+                  <span className="font-semibold text-violet-200 shrink-0">{t.label}</span>
+                  <span className="text-slate-300 truncate max-w-[520px]">{t.detail}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/25 text-violet-200 shrink-0">
+                    后台运行中 · 点击查看
+                  </span>
+                </button>
+              ))}
             </div>
-          )}
+          </div>
+        )}
+
+        <main className="flex-1 overflow-y-auto relative min-h-0">
 
           {/* 所有核心页面保持挂载（CSS hidden 保活），切页绝不中断或重置后台任务与表单状态 */}
           {viewCanvas && (
@@ -348,6 +350,8 @@ export const App: React.FC = () => {
               onRefresh={refreshCurrent}
               onRunScript={handleRunScript}
               onRunDreamina={handleRunDreamina}
+              onBgTaskChange={updateBgTask}
+              onNotify={pushToast}
             />
           </div>
           <div className={!viewCanvas && activeTab === "video" ? "" : "hidden"}>
