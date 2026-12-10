@@ -4,6 +4,7 @@ import { Sidebar, type NavTab } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
 import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { GateModal } from "./components/GateModal";
+import { FeishuAuthModal } from "./components/FeishuAuthModal";
 import { OverviewPage } from "./pages/OverviewPage";
 import { AssetsPage } from "./pages/AssetsPage";
 import { VideoPage } from "./pages/VideoPage";
@@ -16,11 +17,13 @@ import {
   type AppSettings,
   type CmdResult,
   type DreaminaCreditsInfo,
+  type FeishuStatusInfo,
   type LogEntry,
   type ProjectSnapshot,
 } from "./types/pipeline";
 import {
   getDreaminaCredits,
+  getFeishuStatus,
   loadAppSettings,
   onProjectChanged,
   pickDirectory,
@@ -44,6 +47,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   suno_api_key: "",
   suno_api_mode: "suno_proxy",
   update_manifest_url: "https://github.com/sakizu1127-stack/jy-studio-app/releases/latest/download/latest.json",
+  lark_cli_path: "",
   stage_skill_overrides: {},
 };
 
@@ -73,7 +77,23 @@ export const App: React.FC = () => {
   const [bgTasks, setBgTasks] = useState<Record<string, BgTaskInfo>>({});
   const [dreaminaCredits, setDreaminaCredits] = useState<DreaminaCreditsInfo | null>(null);
   const [creditsLoading, setCreditsLoading] = useState(false);
+  const [feishuStatus, setFeishuStatus] = useState<FeishuStatusInfo | null>(null);
+  const [feishuLoading, setFeishuLoading] = useState(false);
+  const [showFeishuModal, setShowFeishuModal] = useState(false);
   const [skillsVersion, setSkillsVersion] = useState(0);
+
+  const refreshFeishuStatus = useCallback(async (): Promise<FeishuStatusInfo | null> => {
+    setFeishuLoading(true);
+    try {
+      const info = await getFeishuStatus();
+      setFeishuStatus(info);
+      return info;
+    } catch {
+      return null;
+    } finally {
+      setFeishuLoading(false);
+    }
+  }, []);
 
   const refreshDreaminaCredits = useCallback(async (silent = true) => {
     setCreditsLoading(true);
@@ -145,6 +165,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     refreshDreaminaCredits(true);
+    refreshFeishuStatus();
     loadAppSettings()
       .then((s) => {
         setSettings(s);
@@ -153,7 +174,7 @@ export const App: React.FC = () => {
         }
       })
       .catch(() => {});
-  }, [loadProject, refreshDreaminaCredits]);
+  }, [loadProject, refreshDreaminaCredits, refreshFeishuStatus]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -278,7 +299,9 @@ export const App: React.FC = () => {
           loading={loading}
           dreaminaCredits={dreaminaCredits}
           creditsLoading={creditsLoading}
+          feishuStatus={feishuStatus}
           onRefreshCredits={() => refreshDreaminaCredits(false)}
+          onOpenFeishuAuth={() => setShowFeishuModal(true)}
           onToggleCanvas={setViewCanvas}
           onOpenGate={(g) => setActiveGate(g)}
           onOpenProject={handleOpenProject}
@@ -337,18 +360,24 @@ export const App: React.FC = () => {
               settings={settings}
               dreaminaCredits={dreaminaCredits}
               creditsLoading={creditsLoading}
+              feishuStatus={feishuStatus}
               onRefreshCredits={() => refreshDreaminaCredits(false)}
+              onOpenFeishuAuth={() => setShowFeishuModal(true)}
               onRefreshProject={refreshCurrent}
               onSelectProject={(dir) => loadProject(dir)}
               onRunScript={handleRunScript}
               onRunDreamina={handleRunDreamina}
               onOpenGate={(g) => setActiveGate(g)}
               onJumpTab={(t) => setActiveTab(t)}
+              onBgTaskChange={updateBgTask}
+              onNotify={pushToast}
             />
           </div>
           <div className={!viewCanvas && activeTab === "assets" ? "" : "hidden"}>
             <AssetsPage
               snapshot={snapshot}
+              feishuStatus={feishuStatus}
+              onOpenFeishuAuth={() => setShowFeishuModal(true)}
               onRefresh={refreshCurrent}
               onRunScript={handleRunScript}
               onRunDreamina={handleRunDreamina}
@@ -391,6 +420,9 @@ export const App: React.FC = () => {
           <div className={!viewCanvas && activeTab === "settings" ? "" : "hidden"}>
             <SettingsPage
               settings={settings}
+              feishuStatus={feishuStatus}
+              onOpenFeishuAuth={() => setShowFeishuModal(true)}
+              onRefreshFeishu={refreshFeishuStatus}
               onUpdateSettings={setSettings}
               onRunDreamina={handleRunDreamina}
               onSkillsChanged={() => setSkillsVersion((v) => v + 1)}
@@ -418,6 +450,16 @@ export const App: React.FC = () => {
           }
           onClose={() => setActiveGate(null)}
           onSubmit={handleGateSubmit}
+        />
+      )}
+
+      {showFeishuModal && (
+        <FeishuAuthModal
+          status={feishuStatus}
+          loading={feishuLoading}
+          onRefreshStatus={refreshFeishuStatus}
+          onClose={() => setShowFeishuModal(false)}
+          onNotify={pushToast}
         />
       )}
     </div>

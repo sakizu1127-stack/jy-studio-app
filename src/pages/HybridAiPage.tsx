@@ -206,6 +206,10 @@ export const HybridAiPage: React.FC<HybridAiPageProps> = ({
     const verLabel = activeSkillInfo?.version ? `（版本 ${activeSkillInfo.version}）` : "";
     const primarySkillPath = activeSkillInfo?.path || "";
     const codexSkillPath = activeSkillInfo?.codex_path || "";
+    const feishuSheetUrl = st.sheet?.url || "";
+    const localCsvName = snapshot.files.sheets[0]?.name
+      ? `01_assets/sheets/${snapshot.files.sheets[0].name}`
+      : "01_assets/sheets/";
 
     const lines = [
       `请继续推进精鹰全自动短剧流水线：`,
@@ -219,6 +223,7 @@ export const HybridAiPage: React.FC<HybridAiPageProps> = ({
       codexSkillPath && codexSkillPath !== primarySkillPath
         ? `- Codex 目录对应路径：${codexSkillPath}`
         : "",
+      `- 资产表格模式：本地 CSV + 飞书在线双表协同（本地：${localCsvName}${feishuSheetUrl ? ` ｜ 飞书：${feishuSheetUrl}` : " ｜ 飞书表待同步创建"}）`,
       `- 当前运行模式：${st.run_mode}`,
       `- 平台默认规格：图片 ${st.settings?.image?.model || "Seedream 5.5"} / 视频 ${st.settings?.video?.model || "Seedance 2.5 样片模式"} ${st.settings?.video?.ratio || "9:16"} ${st.settings?.video?.resolution || "480p"}`,
       `- 已有剧本文件：${snapshot.files.scripts.map((f) => f.name).join("、") || "无"}`,
@@ -227,8 +232,9 @@ export const HybridAiPage: React.FC<HybridAiPageProps> = ({
       `【强制防偏航执行规则（必须严格遵守）】`,
       `1. 动笔前必须先完整读取上述「指定调用技能（${activeSkillName}）」的 SKILL.md 及其同目录 references/ 规范与校验脚本，严格按其格式、字段与质检规则执行。`,
       `2. 严禁盲跑或自行发挥：如果在你的技能目录和上述绝对路径下都找不到该 SKILL.md，或发现技能名称/版本不一致，必须【立即停止执行】并向我报错确认，绝对不要跳过技能文件按通用模板脑补往下写。`,
-      `3. 仅推进本次指定的目标阶段，不得擅自修改或删除已完成阶段的历史成图、即梦画布节点绑定或无关文件。`,
-      `4. 完成后请将结果直接写回项目对应目录并更新 state/pipeline_state.json，我的精鹰桌面工作台已开启实时目录监听，写回后会自动同步刷新界面。`,
+      `3. 双表同步要求：若本阶段涉及资产清单/提示词/成图更新，请同时维护本地 CSV 资产表与飞书在线表格（如已绑定，使用 lark-cli --as user 同步），确保双端数据一致。`,
+      `4. 仅推进本次指定的目标阶段，不得擅自修改或删除已完成阶段的历史成图、即梦画布节点绑定或无关文件。`,
+      `5. 完成后请将结果直接写回项目对应目录并更新 state/pipeline_state.json，我的精鹰桌面工作台已开启实时目录监听，写回后会自动同步刷新界面。`,
     ];
     return lines.filter((line, idx, arr) => !(line === "" && arr[idx - 1] === "")).join("\n");
   };

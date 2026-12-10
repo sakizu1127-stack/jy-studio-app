@@ -17,6 +17,11 @@ import {
   RefreshCw,
   SlidersHorizontal,
   X,
+  QrCode,
+  Table2,
+  UploadCloud,
+  DownloadCloud,
+  Loader2,
 } from "lucide-react";
 import {
   GATE_SHORT_LABELS,
@@ -27,10 +32,13 @@ import {
   type AppSettings,
   type CmdResult,
   type DreaminaCreditsInfo,
+  type FeishuStatusInfo,
   type ProjectSnapshot,
 } from "../types/pipeline";
 import {
   copyFilesToDir,
+  feishuSyncPull,
+  feishuSyncPush,
   joinPath,
   openExternalUrl,
   openInExplorer,
@@ -43,13 +51,20 @@ interface OverviewPageProps {
   settings: AppSettings;
   dreaminaCredits?: DreaminaCreditsInfo | null;
   creditsLoading?: boolean;
+  feishuStatus?: FeishuStatusInfo | null;
   onRefreshCredits?: () => void;
+  onOpenFeishuAuth?: () => void;
   onRefreshProject?: () => Promise<void>;
   onSelectProject: (dir: string) => Promise<void>;
   onRunScript: (title: string, script: string, args: string[]) => Promise<CmdResult>;
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
   onOpenGate: (gateId: string) => void;
   onJumpTab: (tab: "assets" | "video" | "edit" | "ai" | "settings") => void;
+  onBgTaskChange?: (
+    id: string,
+    task: { label: string; detail: string; targetTab: "overview" | "assets" | "video" | "edit" | "ai" | "settings" } | null
+  ) => void;
+  onNotify?: (msg: string) => void;
 }
 
 function statusBadge(status?: string) {
@@ -74,13 +89,17 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   settings,
   dreaminaCredits,
   creditsLoading,
+  feishuStatus,
   onRefreshCredits,
+  onOpenFeishuAuth,
   onRefreshProject,
   onSelectProject,
   onRunScript,
   onRunDreamina,
   onOpenGate,
   onJumpTab,
+  onBgTaskChange,
+  onNotify,
 }) => {
   const [showNewModal, setShowNewModal] = useState(false);
   const [newName, setNewName] = useState("");
@@ -92,6 +111,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   const [g2Input, setG2Input] = useState<string>("");
   const [g4Input, setG4Input] = useState<string>("");
   const [savingBudget, setSavingBudget] = useState(false);
+  const [feishuSyncing, setFeishuSyncing] = useState<"push" | "pull" | null>(null);
 
   const handleOpenExisting = async () => {
     const dir = await pickDirectory("选择短剧项目文件夹");
@@ -187,6 +207,56 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 
   const handleDreaminaLogin = async () => {
     await onRunDreamina("打开浏览器完成即梦授权登录", ["auth", "login", "--format", "json"]);
+  };
+
+  const handleFeishuPush = async () => {
+    if (!snapshot || feishuSyncing) return;
+    if (!feishuStatus?.logged_in) {
+      onOpenFeishuAuth?.();
+      return;
+    }
+    setFeishuSyncing("push");
+    onBgTaskChange?.("feishu_sync", {
+      label: "飞书双表同步",
+      detail: "正在将本地资产表、最新提示词与成图同步到飞书在线表格...",
+      targetTab: "overview",
+    });
+    try {
+      const res = await feishuSyncPush(snapshot.project_dir, false);
+      await onRefreshProject?.();
+      onNotify?.(
+        `✨ 已同步至飞书表格（场景 ${res.scenes ?? 0} / 角色 ${res.characters ?? 0} / 道具 ${res.props ?? 0}，嵌图 ${res.images_uploaded ?? 0} 张）`
+      );
+    } catch (err) {
+      onNotify?.(`⚠️ 同步飞书表格失败：${String(err)}`);
+    } finally {
+      setFeishuSyncing(null);
+      onBgTaskChange?.("feishu_sync", null);
+    }
+  };
+
+  const handleFeishuPull = async () => {
+    if (!snapshot || feishuSyncing) return;
+    if (!feishuStatus?.logged_in) {
+      onOpenFeishuAuth?.();
+      return;
+    }
+    setFeishuSyncing("pull");
+    onBgTaskChange?.("feishu_sync", {
+      label: "飞书表格拉取",
+      detail: "正在从飞书在线表格拉回最新修改到本地 CSV 与提示词...",
+      targetTab: "overview",
+    });
+    try {
+      const res = await feishuSyncPull(snapshot.project_dir);
+      await onRefreshProject?.();
+      onNotify?.(`✅ 已从飞书拉回 ${res.rows_pulled ?? 0} 条资产记录（同步更新提示词 ${res.prompts_updated ?? 0} 个）`);
+    } catch (err) {
+      onNotify?.(`⚠️ 从飞书拉取失败：${String(err)}`);
+    } finally {
+      setFeishuSyncing(null);
+      onBgTaskChange?.("feishu_sync", null);
+    }
   };
 
   // 未打开项目时的欢迎页
@@ -334,12 +404,12 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
         </div>
       </div>
 
-      {/* 核心状态指标卡 */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+      {/* 核心平台连接双卡（即梦画布 + 飞书本地双表协同） */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="rounded-xl bg-[#141822] border border-white/10 p-4">
           <div className="text-xs text-slate-400 flex items-center justify-between">
             <span>即梦画布与授权</span>
-            {dreaminaAuth?.logged_in ? (
+            {dreaminaAuth?.logged_in || dreaminaCredits?.ok ? (
               <span className="text-emerald-400 text-[11px] flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3" /> 已登录
               </span>
@@ -373,6 +443,71 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             </button>
           </div>
         </div>
+
+        {/* 飞书接入 + 本地/飞书双表协同卡片 */}
+        <div className="rounded-xl bg-[#141822] border border-cyan-400/25 p-4">
+          <div className="text-xs text-slate-400 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-cyan-200 font-medium">
+              <Table2 className="w-3.5 h-3.5 text-cyan-400" />
+              飞书接入 · 本地 + 飞书双表协同
+            </span>
+            {feishuStatus?.logged_in ? (
+              <span className="text-emerald-400 text-[11px] flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3" /> {feishuStatus.user_name || "已接入"}
+              </span>
+            ) : (
+              <button
+                onClick={onOpenFeishuAuth}
+                className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-[10px] text-cyan-200 flex items-center gap-1"
+              >
+                <QrCode className="w-3 h-3" /> 扫码接入飞书
+              </button>
+            )}
+          </div>
+          <div className="text-sm font-semibold text-white mt-2 flex items-center justify-between gap-2">
+            <span className="truncate">
+              {st.sheet?.url ? `《${st.project.name}_资产表》（本地 CSV + 飞书在线）` : `当前仅本地 CSV（${snapshot.files.sheets.length} 份），可一键建飞书表`}
+            </span>
+            {st.sheet?.synced_at && (
+              <span className="text-[10px] font-mono text-slate-400 shrink-0">同步于 {st.sheet.synced_at}</span>
+            )}
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+            {st.sheet?.url && (
+              <button
+                onClick={() => openExternalUrl(st.sheet!.url!)}
+                className="text-[11px] text-cyan-300 hover:underline flex items-center gap-1 font-medium"
+              >
+                打开飞书表格 <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
+            <button
+              onClick={handleFeishuPush}
+              disabled={feishuSyncing !== null}
+              className="px-2 py-1 rounded-md bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-400/35 text-[11px] text-cyan-100 flex items-center gap-1 disabled:opacity-50"
+            >
+              {feishuSyncing === "push" ? <Loader2 className="w-3 h-3 animate-spin" /> : <UploadCloud className="w-3 h-3" />}
+              {st.sheet?.url ? "推送更新至飞书(含成图)" : "一键生成飞书资产表"}
+            </button>
+            {st.sheet?.url && (
+              <button
+                onClick={handleFeishuPull}
+                disabled={feishuSyncing !== null}
+                className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/15 text-[11px] text-slate-200 flex items-center gap-1 disabled:opacity-50"
+              >
+                {feishuSyncing === "pull" ? <Loader2 className="w-3 h-3 animate-spin" /> : <DownloadCloud className="w-3 h-3" />}
+                从飞书拉回本地
+              </button>
+            )}
+            <button onClick={onOpenFeishuAuth} className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1">
+              <QrCode className="w-3 h-3" /> 扫码管理
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 核心数据指标三卡 */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
 
         <div className="rounded-xl bg-[#141822] border border-white/10 p-4">
           <div className="text-xs text-slate-400 flex items-center justify-between">

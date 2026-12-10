@@ -103,7 +103,9 @@ export interface PipelineState {
   sheet?: {
     kind?: string;
     url?: string | null;
+    token?: string | null;
     path?: string | null;
+    synced_at?: string | null;
   };
   budgets?: Record<string, { approved?: number; committed?: number; remaining?: number } | number>;
   stages?: Record<string, StageState>;
@@ -178,6 +180,29 @@ export interface DreaminaCreditsInfo {
   error?: string | null;
 }
 
+export interface FeishuStatusInfo {
+  installed: boolean;
+  bin_path?: string | null;
+  configured: boolean;
+  logged_in: boolean;
+  user_name?: string | null;
+  user_open_id?: string | null;
+  app_id?: string | null;
+  expires_at?: string | null;
+  refresh_expires_at?: string | null;
+  error?: string | null;
+}
+
+export interface FeishuQrSession {
+  ok: boolean;
+  stage: "config_init" | "user_login" | string;
+  url: string;
+  device_code?: string | null;
+  qr_data_url?: string | null;
+  expires_in?: number | null;
+  message: string;
+}
+
 export interface GateBudgetSummary {
   approved: number;
   committed: number;
@@ -236,6 +261,7 @@ export interface AppSettings {
   suno_api_key: string;
   suno_api_mode: string;
   update_manifest_url: string;
+  lark_cli_path?: string;
   stage_skill_overrides?: Record<string, string>;
 }
 

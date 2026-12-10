@@ -22,15 +22,23 @@ import {
   ZoomIn,
   ZoomOut,
   X,
+  ExternalLink,
+  QrCode,
+  UploadCloud,
+  DownloadCloud,
 } from "lucide-react";
 import type { NavTab } from "../components/Sidebar";
-import type { AssetVersionItem, CmdResult, FileItem, ManifestJob, ProjectSnapshot } from "../types/pipeline";
+import type { AssetVersionItem, CmdResult, FeishuStatusInfo, FileItem, ManifestJob, ProjectSnapshot } from "../types/pipeline";
 import {
   archiveExtraAssetVersion,
   copyFilesToDir,
+  feishuSyncPull,
+  feishuSyncPush,
+  feishuUpdateSingleAsset,
   joinPath,
   listAssetVersions,
   mediaUrl,
+  openExternalUrl,
   openInExplorer,
   pickFiles,
   readTextFile,
@@ -41,6 +49,8 @@ import {
 
 interface AssetsPageProps {
   snapshot: ProjectSnapshot | null;
+  feishuStatus?: FeishuStatusInfo | null;
+  onOpenFeishuAuth?: () => void;
   onRefresh: () => Promise<void>;
   onRunScript: (title: string, script: string, args: string[]) => Promise<CmdResult>;
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
@@ -90,6 +100,8 @@ function formatShortTime(mtimeSec?: number): string {
 
 export const AssetsPage: React.FC<AssetsPageProps> = ({
   snapshot,
+  feishuStatus,
+  onOpenFeishuAuth,
   onRefresh,
   onRunScript,
   onRunDreamina,
@@ -116,6 +128,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
   const [promptFlash, setPromptFlash] = useState(false);
   const [versionBump, setVersionBump] = useState<number>(0);
   const [previewImage, setPreviewImage] = useState<PreviewImageTarget | null>(null);
+  const [feishuSyncing, setFeishuSyncing] = useState<"push" | "push_text" | "pull" | null>(null);
 
   const promptChipRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const flashTimerRef = useRef<number | null>(null);
@@ -467,6 +480,10 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
         setVersionBump((v) => v + 1);
         await onRefresh();
         onNotify?.(`✨ 「${task.label}」已生成好并自动下载入库（共 ${totalSaved} 张）！`);
+        // 若项目已绑定飞书表格且飞书已登录，静默同步更新飞书对应单元格成图与提示词
+        if (snapshot.state?.sheet?.url && feishuStatus?.logged_in) {
+          void feishuUpdateSingleAsset(snapshot.project_dir, task.assetId, task.outputPath).catch(() => {});
+        }
       } else {
         setTasks((prev) =>
           prev.map((t) =>
@@ -640,18 +657,91 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
     }
   };
 
+  const feishuSheetUrl = snapshot.state?.sheet?.url || "";
+  const feishuSyncedAt = snapshot.state?.sheet?.synced_at || "";
+
+  const handleFeishuPush = async (skipImages = false) => {
+    if (feishuSyncing) return;
+    if (!feishuStatus?.logged_in) {
+      onOpenFeishuAuth?.();
+      return;
+    }
+    setFeishuSyncing(skipImages ? "push_text" : "push");
+    onBgTaskChange?.("feishu_assets_sync", {
+      label: "飞书双表同步",
+      detail: skipImages
+        ? "正在快速同步本地文字与最新提示词到飞书表格..."
+        : "正在将本地资产表、提示词与全部成图同步到飞书表格...",
+      targetTab: "assets",
+    });
+    try {
+      const res = await feishuSyncPush(snapshot.project_dir, skipImages);
+      await onRefresh();
+      onNotify?.(
+        skipImages
+          ? `✅ 已将文字与提示词同步至飞书表格（场景 ${res.scenes ?? 0} / 角色 ${res.characters ?? 0} / 道具 ${res.props ?? 0}）`
+          : `✨ 已同步至飞书表格并嵌入 ${res.images_uploaded ?? 0} 张高清预览成图！`
+      );
+    } catch (err) {
+      onNotify?.(`⚠️ 推送飞书表格失败：${String(err)}`);
+    } finally {
+      setFeishuSyncing(null);
+      onBgTaskChange?.("feishu_assets_sync", null);
+    }
+  };
+
+  const handleFeishuPull = async () => {
+    if (feishuSyncing) return;
+    if (!feishuStatus?.logged_in) {
+      onOpenFeishuAuth?.();
+      return;
+    }
+    setFeishuSyncing("pull");
+    onBgTaskChange?.("feishu_assets_sync", {
+      label: "飞书表格拉取",
+      detail: "正在从飞书在线表格拉取团队修改并回写本地 CSV 与提示词...",
+      targetTab: "assets",
+    });
+    try {
+      const res = await feishuSyncPull(snapshot.project_dir);
+      await onRefresh();
+      onNotify?.(`✅ 已从飞书拉回 ${res.rows_pulled ?? 0} 条资产记录，更新 ${res.prompts_updated ?? 0} 份本地提示词`);
+    } catch (err) {
+      onNotify?.(`⚠️ 从飞书拉取失败：${String(err)}`);
+    } finally {
+      setFeishuSyncing(null);
+      onBgTaskChange?.("feishu_assets_sync", null);
+    }
+  };
+
   return (
     <div className="px-6 pb-6 max-w-[1440px] mx-auto">
-      {/* 顶部吸顶固定栏：下滑浏览长列表时始终固定在顶部，随时一键切换分类或导入成图 */}
+      {/* 顶部吸顶固定栏：下滑浏览长列表时始终固定在顶部，随时一键切换分类或同步飞书 */}
       <div className="sticky top-0 z-30 -mx-6 px-6 pt-4 pb-2.5 mb-5 bg-[#0d0f14]/95 backdrop-blur-md border-b border-white/10 shadow-lg shadow-black/30 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-lg font-bold text-white">资产工坊（阶段 1 – 阶段 5）</h1>
+            <h1 className="text-lg font-bold text-white">资产工坊（阶段 1 – 阶段 5 · 本地 + 飞书双表）</h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              点击任意图片即可在右侧修改提示词并原地生图（自动后台下载入库），左上角切换版本同步即梦画布，右下角可放大看高清细节。
+              点击任意图片在右侧改词并原地生图（自动入库），左上角切版本同步即梦画布与飞书表格，右下角可高清放大。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {feishuSheetUrl ? (
+              <button
+                onClick={() => openExternalUrl(feishuSheetUrl)}
+                className="px-3 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/40 text-xs font-medium text-cyan-200 flex items-center gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5" /> 打开飞书表格
+              </button>
+            ) : null}
+            <button
+              onClick={() => handleFeishuPush(false)}
+              disabled={feishuSyncing !== null}
+              className="px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-400/35 text-xs font-medium text-emerald-200 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              {feishuSyncing === "push" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
+              {feishuSheetUrl ? "同步飞书表格" : "生成飞书表格"}
+            </button>
             <button
               onClick={handleCreateCanvas}
               className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white flex items-center gap-1.5"
@@ -688,7 +778,7 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
               },
               {
                 id: "sheets",
-                label: `本地资产表 (${snapshot.files.sheets.length})`,
+                label: `资产表（本地+飞书 · ${snapshot.files.sheets.length}）`,
                 icon: <Table2 className="w-3.5 h-3.5" />,
               },
             ].map((tab) => (
@@ -1013,8 +1103,79 @@ export const AssetsPage: React.FC<AssetsPageProps> = ({
 
           {subTab === "sheets" && (
             <div className="space-y-4">
+              {/* 本地 + 飞书双表协同控制台 */}
+              <div className="rounded-xl bg-[#141822] border border-cyan-400/25 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-white flex items-center gap-2">
+                      <Table2 className="w-4 h-4 text-cyan-400" />
+                      本地 CSV + 飞书在线表格双表协同
+                      {feishuSheetUrl && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                          已绑定飞书云表
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-1">
+                      {feishuSheetUrl
+                        ? `云端飞书表已关联${feishuSyncedAt ? `（上次同步：${feishuSyncedAt}）` : ""}，支持把本地成图一键嵌入飞书单元格，也支持把团队在飞书改过的文字/备注拉回本地。`
+                        : "当前仅存在本地 CSV，扫码接入飞书后可一键同步生成飞书在线《剧名_资产表》并嵌入成图，方便团队在线审图。"}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!feishuStatus?.logged_in && (
+                      <button
+                        onClick={onOpenFeishuAuth}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-medium text-white flex items-center gap-1.5"
+                      >
+                        <QrCode className="w-3.5 h-3.5" /> 扫码接入飞书
+                      </button>
+                    )}
+                    {feishuSheetUrl && (
+                      <button
+                        onClick={() => openExternalUrl(feishuSheetUrl)}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> 浏览器打开飞书表格
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/10">
+                  <button
+                    onClick={() => handleFeishuPush(false)}
+                    disabled={feishuSyncing !== null}
+                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-50 text-xs font-medium text-white flex items-center gap-1.5"
+                  >
+                    {feishuSyncing === "push" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
+                    {feishuSheetUrl ? "推送本地→飞书（含全部成图）" : "一键新建并推送到飞书（含成图）"}
+                  </button>
+                  {feishuSheetUrl && (
+                    <>
+                      <button
+                        onClick={() => handleFeishuPush(true)}
+                        disabled={feishuSyncing !== null}
+                        className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/15 text-xs text-slate-200 flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {feishuSyncing === "push_text" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5 text-cyan-300" />}
+                        仅推送文字/提示词（极速）
+                      </button>
+                      <button
+                        onClick={handleFeishuPull}
+                        disabled={feishuSyncing !== null}
+                        className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-xs text-indigo-200 flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {feishuSyncing === "pull" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <DownloadCloud className="w-3.5 h-3.5" />}
+                        从飞书拉回本地 CSV
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
               {snapshot.files.sheets.length === 0 ? (
-                <EmptyHint text="暂无本地 CSV 资产表（如项目走飞书表格路线，链接记录在项目状态中）。" />
+                <EmptyHint text="暂无本地 CSV 资产表（点击上方按钮可从飞书拉回本地或由流水线自动生成）。" />
               ) : (
                 snapshot.files.sheets.map((sheet) => (
                   <div key={sheet.path} className="rounded-xl bg-[#141822] border border-white/10 overflow-hidden">
@@ -1534,6 +1695,8 @@ const AssetVersionPicker: React.FC<{
       });
       try {
         const res = await syncCanvasAssetVersion(projectDir, filePath, assetId);
+        // 若项目已绑定飞书表格，同时静默同步更新飞书对应单元格图片
+        void feishuUpdateSingleAsset(projectDir, assetId, filePath).catch(() => {});
         await onSwitched();
         if (res.skipped) {
           onNotify?.(`已切换「${assetId}」至 ${ver.label}（${res.reason || "未绑定即梦画布节点"}）`);

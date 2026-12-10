@@ -15,8 +15,9 @@ import {
   FileArchive,
   FolderOpen,
   Loader2,
+  QrCode,
 } from "lucide-react";
-import { SKILL_CN_NAMES, type AiCliStatus, type AppSettings, type CmdResult } from "../types/pipeline";
+import { SKILL_CN_NAMES, type AiCliStatus, type AppSettings, type CmdResult, type FeishuStatusInfo } from "../types/pipeline";
 import {
   checkAppUpdate,
   detectAiClis,
@@ -38,6 +39,9 @@ import {
 
 interface SettingsPageProps {
   settings: AppSettings;
+  feishuStatus?: FeishuStatusInfo | null;
+  onOpenFeishuAuth?: () => void;
+  onRefreshFeishu?: () => Promise<FeishuStatusInfo | null>;
   onUpdateSettings: (next: AppSettings) => void;
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
   onSkillsChanged?: () => void;
@@ -45,6 +49,9 @@ interface SettingsPageProps {
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
+  feishuStatus,
+  onOpenFeishuAuth,
+  onRefreshFeishu,
   onUpdateSettings,
   onRunDreamina,
   onSkillsChanged,
@@ -506,6 +513,60 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               value={draft.python_path}
               onChange={(e) => setDraft({ ...draft, python_path: e.target.value })}
               placeholder="留空默认使用随安装包内置的独立执行引擎"
+              className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
+            />
+          </div>
+        </div>
+
+        {/* 飞书 CLI（lark-cli）扫码接入配置 */}
+        <div className="pt-3 border-t border-white/10 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-medium text-slate-200 flex items-center gap-2">
+                飞书 CLI（lark-cli）接入 · 本地 + 飞书双表协同
+                {feishuStatus?.logged_in ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                    已连接 · {feishuStatus.user_name || "已授权"}
+                  </span>
+                ) : feishuStatus?.installed ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-200 border border-amber-400/30">
+                    已安装 · 待扫码登录
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/15 text-rose-200 border border-rose-400/30">
+                    未安装
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                {feishuStatus?.bin_path
+                  ? `检测到路径：${feishuStatus.bin_path}`
+                  : "留空自动检测本机 lark-cli，点击右侧按钮可在软件内直接扫码完成飞书应用凭证与账号授权。"}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onRefreshFeishu?.()}
+                className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white"
+              >
+                检测飞书状态
+              </button>
+              <button
+                type="button"
+                onClick={onOpenFeishuAuth}
+                className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-medium text-white flex items-center gap-1.5"
+              >
+                <QrCode className="w-3.5 h-3.5" /> 飞书扫码接入
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">飞书 CLI 自定义路径（留空则自动检测）</label>
+            <input
+              value={draft.lark_cli_path || ""}
+              onChange={(e) => setDraft({ ...draft, lark_cli_path: e.target.value })}
+              placeholder="留空自动检测（Windows: %APPDATA%\\npm\\lark-cli.cmd；Mac: /opt/homebrew/bin/lark-cli）"
               className="w-full px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/15 text-xs font-mono text-slate-200"
             />
           </div>

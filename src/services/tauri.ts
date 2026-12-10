@@ -2,7 +2,16 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { AiCliStatus, AppSettings, AssetVersionItem, CmdResult, DreaminaCreditsInfo, ProjectSnapshot } from "../types/pipeline";
+import type {
+  AiCliStatus,
+  AppSettings,
+  AssetVersionItem,
+  CmdResult,
+  DreaminaCreditsInfo,
+  FeishuQrSession,
+  FeishuStatusInfo,
+  ProjectSnapshot,
+} from "../types/pipeline";
 
 export function joinPath(base: string, ...parts: string[]): string {
   const sep = base.includes("\\") && !base.startsWith("/") ? "\\" : "/";
@@ -248,6 +257,61 @@ export async function launchCliAuthLogin(
 
 export async function getDreaminaCredits(): Promise<DreaminaCreditsInfo> {
   return await invoke<DreaminaCreditsInfo>("get_dreamina_credits");
+}
+
+export async function getFeishuStatus(): Promise<FeishuStatusInfo> {
+  return await invoke<FeishuStatusInfo>("get_feishu_status");
+}
+
+export async function feishuStartConfigInit(): Promise<FeishuQrSession> {
+  return await invoke<FeishuQrSession>("feishu_start_config_init");
+}
+
+export async function feishuStartLogin(): Promise<FeishuQrSession> {
+  return await invoke<FeishuQrSession>("feishu_start_login");
+}
+
+export async function feishuFinishLogin(deviceCode: string): Promise<any> {
+  return await invoke("feishu_finish_login", { deviceCode });
+}
+
+export async function feishuLogout(): Promise<boolean> {
+  return await invoke<boolean>("feishu_logout");
+}
+
+export async function feishuSyncPush(
+  projectDir: string,
+  skipImages = false
+): Promise<{
+  ok: boolean;
+  created_new?: boolean;
+  url?: string;
+  token?: string;
+  scenes?: number;
+  characters?: number;
+  props?: number;
+  images_uploaded?: number;
+  images_failed?: number;
+}> {
+  return await invoke("feishu_sync_push", { projectDir, skipImages });
+}
+
+export async function feishuSyncPull(
+  projectDir: string
+): Promise<{ ok: boolean; rows_pulled?: number; prompts_updated?: number; csv_path?: string }> {
+  return await invoke("feishu_sync_pull", { projectDir });
+}
+
+export async function feishuUpdateSingleAsset(
+  projectDir: string,
+  assetId: string,
+  filePath?: string
+): Promise<{ ok: boolean; skipped?: boolean; sheet?: string; row?: number; updated_image?: boolean; updated_prompt?: boolean }> {
+  return await invoke("feishu_update_single_asset", {
+    projectDir,
+    assetId,
+    filePath: filePath ?? null,
+  });
 }
 
 export async function listAssetVersions(filePath: string): Promise<AssetVersionItem[]> {

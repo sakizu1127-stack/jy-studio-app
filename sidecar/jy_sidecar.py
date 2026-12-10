@@ -952,6 +952,537 @@ def cmd_sync_canvas_version(project_dir: str, file_path: str, dreamina_bin: str,
     return 0
 
 
+def _run_lark_json(lark_bin: str, args: list[str], cwd: Path) -> tuple[int, dict, str]:
+    env = dict(os.environ)
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+    env["PYTHONUTF8"] = "1"
+    is_win = sys.platform.startswith("win")
+    low = lark_bin.lower()
+    if is_win and (low.endswith(".cmd") or low.endswith(".bat") or low == "lark-cli"):
+        cmd = ["cmd", "/c", lark_bin] + args
+    else:
+        cmd = [lark_bin] + args
+    creationflags = 0x08000000 if is_win else 0
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=creationflags,
+    )
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    parsed: dict = {}
+    for cand in (out, err):
+        if cand.startswith("{"):
+            try:
+                parsed = json.loads(cand)
+                break
+            except Exception:
+                pass
+    return proc.returncode, parsed, (err or out)
+
+
+def _prepare_feishu_thumb(src_img: Path, thumbs_dir: Path, key: str) -> str:
+    from PIL import Image
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    dest = thumbs_dir / f"{key}.jpg"
+    with Image.open(src_img) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        max_side = 1280
+        if max(w, h) > max_side:
+            scale = max_side / float(max(w, h))
+            rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+        rgb.save(dest, format="JPEG", quality=88, optimize=True)
+    return f"./thumbs/{key}.jpg"
+
+
+def _find_project_csv(proj: Path) -> Path | None:
+    sdir = proj / "01_assets" / "sheets"
+    if not sdir.is_dir():
+        return None
+    csvs = sorted(sdir.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return csvs[0] if csvs else None
+
+
+def _col_letter(idx_0: int) -> str:
+    res = ""
+    n = idx_0 + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        res = chr(65 + rem) + res
+    return res
+
+
+def cmd_feishu_sync_push(project_dir: str, lark_bin: str, skip_images: bool = False) -> int:
+    import datetime
+    import tempfile
+
+    proj = Path(project_dir).resolve()
+    state_file = proj / "state" / "pipeline_state.json"
+    state = safe_read_json(state_file) or {}
+    proj_name = ((state.get("project") or {}).get("name") or proj.name).strip() or proj.name
+
+    csv_path = _find_project_csv(proj)
+    scenes_rows: list[list[str]] = []
+    chars_rows: list[list[str]] = []
+    props_rows: list[list[str]] = []
+    image_jobs: list[tuple[str, str, Path, str]] = []
+
+    if csv_path and csv_path.is_file():
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                kind = (row.get("类型") or "").strip()
+                aid = (row.get("编号") or "").strip()
+                if not aid:
+                    continue
+                name = (row.get("名称") or row.get("场景名") or row.get("角色名") or row.get("道具名") or "").strip()
+                imp = (row.get("重要度") or "").strip()
+                look = (row.get("造型/状态") or "").strip()
+                eps = (row.get("出现集/场") or "").strip()
+                cnt = (row.get("出现次数") or "").strip()
+                basis = (row.get("剧本依据") or "").strip()
+                cont = (row.get("连戏要点") or "").strip()
+                make_flag = (row.get("制作") or "制作").strip()
+                status = (row.get("状态") or "").strip()
+                ref = (row.get("参考") or "").strip()
+                prompt = (row.get("Prompt") or "").strip()
+                setting = (row.get("设置") or "").strip()
+                fname = (row.get("文件名") or f"{aid}.png").strip()
+                img_rel = (row.get("资产图") or "").strip()
+                note = (row.get("备注") or "").strip()
+
+                pfile = proj / "01_assets" / "prompts" / f"{aid}.txt"
+                if pfile.is_file():
+                    lp = pfile.read_text(encoding="utf-8", errors="replace").strip()
+                    if lp:
+                        prompt = lp
+
+                if kind == "场景":
+                    r_idx = len(scenes_rows) + 2
+                    scenes_rows.append([aid, name, eps, basis, status, ref, prompt, setting, fname, "", note])
+                    img_path = (proj / img_rel) if img_rel else (proj / "01_assets" / "images" / "scenes" / f"{aid}.png")
+                    if img_path.is_file():
+                        image_jobs.append(("场景", f"J{r_idx}", img_path, f"sc_{r_idx}"))
+                elif kind == "角色":
+                    r_idx = len(chars_rows) + 2
+                    refined_list = sorted((proj / "01_assets" / "refined").glob(f"{aid}_REFINED*.png")) if (proj / "01_assets" / "refined").is_dir() else []
+                    raw_char = (proj / img_rel) if img_rel else (proj / "01_assets" / "images" / "characters" / f"{aid}.png")
+                    chosen = refined_list[-1] if refined_list else raw_char
+                    chars_rows.append([aid, name, imp, look, eps, basis, make_flag, status, ref, prompt, setting, fname, "", note])
+                    if chosen.is_file():
+                        image_jobs.append(("角色", f"M{r_idx}", chosen, f"ch_{r_idx}"))
+                elif kind == "道具":
+                    r_idx = len(props_rows) + 2
+                    props_rows.append([aid, name, eps, cnt, cont, status, ref, prompt, setting, fname, "", note])
+                    img_path = (proj / img_rel) if img_rel else (proj / "01_assets" / "images" / "props" / f"{aid}.png")
+                    if img_path.is_file():
+                        image_jobs.append(("道具", f"K{r_idx}", img_path, f"pr_{r_idx}"))
+    else:
+        # 兜底：若尚无本地 CSV，则直接从 01_assets/images 扫描构建三表
+        for sub, kind_label in (("scenes", "场景"), ("characters", "角色"), ("props", "道具")):
+            idir = proj / "01_assets" / "images" / sub
+            if not idir.is_dir():
+                continue
+            for img in sorted(idir.iterdir(), key=lambda x: x.name.lower()):
+                if not img.is_file() or img.name.startswith(".") or img.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                    continue
+                aid = img.stem
+                pfile = proj / "01_assets" / "prompts" / f"{aid}.txt"
+                prompt = pfile.read_text(encoding="utf-8", errors="replace").strip() if pfile.is_file() else ""
+                if kind_label == "场景":
+                    r_idx = len(scenes_rows) + 2
+                    scenes_rows.append([aid, aid, "", "", "已生成", "", prompt, "Seedream 5.5 · 21:9 · 2K", img.name, "", ""])
+                    image_jobs.append(("场景", f"J{r_idx}", img, f"sc_{r_idx}"))
+                elif kind_label == "角色":
+                    r_idx = len(chars_rows) + 2
+                    chars_rows.append([aid, aid, "", "", "", "", "制作", "已生成", "", prompt, "Seedream 5.5 · 2:3 · 2K", img.name, "", ""])
+                    image_jobs.append(("角色", f"M{r_idx}", img, f"ch_{r_idx}"))
+                else:
+                    r_idx = len(props_rows) + 2
+                    props_rows.append([aid, aid, "", "", "", "已生成", "", prompt, "Seedream 5.5 · 1:1 · 2K", img.name, "", ""])
+                    image_jobs.append(("道具", f"K{r_idx}", img, f"pr_{r_idx}"))
+
+    if not scenes_rows and not chars_rows and not props_rows:
+        print(json.dumps({"ok": False, "error": "本地尚无资产表或资产图片可同步，请先完成阶段 1 资产清单。"}, ensure_ascii=False))
+        return 1
+
+    sheets_payload = {
+        "sheets": [
+            {
+                "name": "场景",
+                "columns": ["编号", "场景名", "出现集/场", "剧本依据", "状态", "参考", "Prompt", "设置", "文件名", "资产图", "备注"],
+                "data": scenes_rows,
+            },
+            {
+                "name": "角色",
+                "columns": ["编号", "角色名", "重要度", "造型/状态", "出现集/场", "剧本依据", "制作", "状态", "参考", "Prompt", "设置", "文件名", "资产图", "备注"],
+                "data": chars_rows,
+            },
+            {
+                "name": "道具",
+                "columns": ["编号", "道具名", "出现集/场", "出现次数", "连戏要点", "状态", "参考", "Prompt", "设置", "文件名", "资产图", "备注"],
+                "data": props_rows,
+            },
+        ]
+    }
+    styles_payload = {
+        "styles": [
+            {
+                "name": "场景",
+                "freeze": {"rows": 1, "cols": 1},
+                "cell_styles": [
+                    {"range": "A1:K1", "font_weight": "bold", "background_color": "#EEF2FF", "horizontal_alignment": "center", "vertical_alignment": "middle"},
+                    {"range": f"A2:K{max(2, len(scenes_rows)+1)}", "vertical_alignment": "top", "word_wrap": "auto-wrap"},
+                ],
+                "col_sizes": [
+                    {"range": "A:A", "type": "pixel", "size": 170},
+                    {"range": "D:D", "type": "pixel", "size": 280},
+                    {"range": "G:G", "type": "pixel", "size": 420},
+                    {"range": "I:I", "type": "pixel", "size": 170},
+                    {"range": "J:J", "type": "pixel", "size": 280},
+                ],
+                "row_sizes": [
+                    {"range": "1:1", "type": "pixel", "size": 34},
+                    {"range": f"2:{max(2, len(scenes_rows)+1)}", "type": "pixel", "size": 150},
+                ],
+            },
+            {
+                "name": "角色",
+                "freeze": {"rows": 1, "cols": 1},
+                "cell_styles": [
+                    {"range": "A1:N1", "font_weight": "bold", "background_color": "#EEF2FF", "horizontal_alignment": "center", "vertical_alignment": "middle"},
+                    {"range": f"A2:N{max(2, len(chars_rows)+1)}", "vertical_alignment": "top", "word_wrap": "auto-wrap"},
+                ],
+                "col_sizes": [
+                    {"range": "A:A", "type": "pixel", "size": 160},
+                    {"range": "F:F", "type": "pixel", "size": 280},
+                    {"range": "J:J", "type": "pixel", "size": 420},
+                    {"range": "L:L", "type": "pixel", "size": 170},
+                    {"range": "M:M", "type": "pixel", "size": 280},
+                ],
+                "row_sizes": [
+                    {"range": "1:1", "type": "pixel", "size": 34},
+                    {"range": f"2:{max(2, len(chars_rows)+1)}", "type": "pixel", "size": 175},
+                ],
+            },
+            {
+                "name": "道具",
+                "freeze": {"rows": 1, "cols": 1},
+                "cell_styles": [
+                    {"range": "A1:L1", "font_weight": "bold", "background_color": "#EEF2FF", "horizontal_alignment": "center", "vertical_alignment": "middle"},
+                    {"range": f"A2:L{max(2, len(props_rows)+1)}", "vertical_alignment": "top", "word_wrap": "auto-wrap"},
+                ],
+                "col_sizes": [
+                    {"range": "A:A", "type": "pixel", "size": 170},
+                    {"range": "E:E", "type": "pixel", "size": 280},
+                    {"range": "H:H", "type": "pixel", "size": 420},
+                    {"range": "J:J", "type": "pixel", "size": 170},
+                    {"range": "K:K", "type": "pixel", "size": 240},
+                ],
+                "row_sizes": [
+                    {"range": "1:1", "type": "pixel", "size": 34},
+                    {"range": f"2:{max(2, len(props_rows)+1)}", "type": "pixel", "size": 160},
+                ],
+            },
+        ]
+    }
+
+    existing_url = ((state.get("sheet") or {}).get("url") or "").strip()
+    existing_token = ((state.get("sheet") or {}).get("token") or "").strip()
+
+    with tempfile.TemporaryDirectory(prefix="jy_feishu_push_") as tmp:
+        tdir = Path(tmp)
+        (tdir / "sheets.json").write_text(json.dumps(sheets_payload, ensure_ascii=False), encoding="utf-8")
+        (tdir / "styles.json").write_text(json.dumps(styles_payload, ensure_ascii=False), encoding="utf-8")
+
+        created_new = False
+        sheet_url = existing_url
+        token = existing_token
+
+        if existing_url:
+            rc, res, err = _run_lark_json(
+                lark_bin,
+                ["sheets", "+table-put", "--as", "user", "--url", existing_url, "--sheets", "@./sheets.json", "--styles", "@./styles.json"],
+                cwd=tdir,
+            )
+            if rc != 0 or res.get("ok") is False:
+                print(json.dumps({"ok": False, "error": f"更新已有飞书表格失败: {err}"}, ensure_ascii=False))
+                return 1
+        else:
+            rc, res, err = _run_lark_json(
+                lark_bin,
+                ["sheets", "+workbook-create", "--as", "user", "--title", f"{proj_name}_资产表", "--sheets", "@./sheets.json", "--styles", "@./styles.json"],
+                cwd=tdir,
+            )
+            if rc != 0 or res.get("ok") is False:
+                print(json.dumps({"ok": False, "error": f"创建飞书表格失败: {err}"}, ensure_ascii=False))
+                return 1
+            data = res.get("data") or {}
+            sheet_url = data.get("url") or (data.get("spreadsheet") or {}).get("url") or ""
+            token = data.get("spreadsheet_token") or (data.get("spreadsheet") or {}).get("spreadsheet_token") or ""
+            created_new = True
+
+        uploaded_ok = 0
+        uploaded_failed = 0
+        if not skip_images and sheet_url:
+            thumbs_dir = tdir / "thumbs"
+            for sname, cell_range, local_img, key in image_jobs:
+                try:
+                    rel_thumb = _prepare_feishu_thumb(local_img, thumbs_dir, key)
+                    rc_i, res_i, _ = _run_lark_json(
+                        lark_bin,
+                        ["sheets", "+cells-set-image", "--as", "user", "--url", sheet_url, "--sheet-name", sname, "--range", cell_range, "--image", rel_thumb],
+                        cwd=tdir,
+                    )
+                    if rc_i == 0 and res_i.get("ok") is not False:
+                        uploaded_ok += 1
+                    else:
+                        uploaded_failed += 1
+                except Exception:
+                    uploaded_failed += 1
+
+    if state_file.is_file() and sheet_url:
+        st = safe_read_json(state_file) or {}
+        st.setdefault("sheet", {})
+        st["sheet"]["kind"] = "local+feishu"
+        st["sheet"]["url"] = sheet_url
+        if token:
+            st["sheet"]["token"] = token
+        if csv_path:
+            try:
+                st["sheet"]["path"] = csv_path.relative_to(proj).as_posix()
+            except Exception:
+                pass
+        st["sheet"]["synced_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        state_file.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(json.dumps({
+        "ok": True,
+        "created_new": created_new,
+        "url": sheet_url,
+        "token": token,
+        "scenes": len(scenes_rows),
+        "characters": len(chars_rows),
+        "props": len(props_rows),
+        "images_uploaded": uploaded_ok,
+        "images_failed": uploaded_failed,
+    }, ensure_ascii=False))
+    return 0
+
+
+def _parse_lark_csv_text(raw_res: dict) -> list[list[str]]:
+    data = raw_res.get("data") or {}
+    txt = data.get("csv") or data.get("annotated_csv") or ""
+    if not txt:
+        return []
+    # 去除 [row=N] 前缀（若存在）
+    cleaned_lines = [re.sub(r"^\[row=\d+\]\s*", "", ln) for ln in txt.splitlines()]
+    reader = csv.reader(io.StringIO("\n".join(cleaned_lines)))
+    return [row for row in reader if any(c.strip() for c in row)]
+
+
+def cmd_feishu_sync_pull(project_dir: str, lark_bin: str) -> int:
+    import datetime
+    import tempfile
+
+    proj = Path(project_dir).resolve()
+    state_file = proj / "state" / "pipeline_state.json"
+    state = safe_read_json(state_file) or {}
+    sheet_url = ((state.get("sheet") or {}).get("url") or "").strip()
+    if not sheet_url:
+        print(json.dumps({"ok": False, "error": "当前项目尚未绑定飞书表格，请先点击「推送本地→飞书」创建并绑定。"}, ensure_ascii=False))
+        return 1
+
+    # 保留原本地 CSV 中的本地图片相对路径，避免拉回时把本地图片路径覆盖为空
+    existing_csv = _find_project_csv(proj)
+    old_img_map: dict[str, str] = {}
+    if existing_csv and existing_csv.is_file():
+        with open(existing_csv, "r", encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                rid = (r.get("编号") or "").strip()
+                rimg = (r.get("资产图") or "").strip()
+                if rid and rimg:
+                    old_img_map[rid] = rimg
+
+    unified_cols = ["类型", "编号", "名称", "重要度", "造型/状态", "出现集/场", "出现次数", "剧本依据", "连戏要点", "制作", "状态", "参考", "Prompt", "设置", "文件名", "资产图", "备注"]
+    merged_rows: list[dict[str, str]] = []
+    prompts_updated = 0
+
+    with tempfile.TemporaryDirectory(prefix="jy_feishu_pull_") as tmp:
+        tdir = Path(tmp)
+        for sname in ("场景", "角色", "道具"):
+            rc, res, _ = _run_lark_json(
+                lark_bin,
+                ["sheets", "+csv-get", "--as", "user", "--url", sheet_url, "--sheet-name", sname],
+                cwd=tdir,
+            )
+            if rc != 0 or res.get("ok") is False:
+                continue
+            rows = _parse_lark_csv_text(res)
+            if len(rows) < 2:
+                continue
+            headers = [h.strip() for h in rows[0]]
+            for r in rows[1:]:
+                rmap = {headers[i]: (r[i].strip() if i < len(r) else "") for i in range(len(headers))}
+                aid = rmap.get("编号", "")
+                if not aid:
+                    continue
+                name = rmap.get("场景名") or rmap.get("角色名") or rmap.get("道具名") or rmap.get("名称") or aid
+                prompt_val = rmap.get("Prompt", "")
+                if prompt_val:
+                    pdir = proj / "01_assets" / "prompts"
+                    pdir.mkdir(parents=True, exist_ok=True)
+                    pfile = pdir / f"{aid}.txt"
+                    old_txt = pfile.read_text(encoding="utf-8", errors="replace").strip() if pfile.is_file() else ""
+                    if old_txt != prompt_val:
+                        pfile.write_text(prompt_val, encoding="utf-8")
+                        prompts_updated += 1
+                sub_dir = "scenes" if sname == "场景" else ("characters" if sname == "角色" else "props")
+                default_img = f"01_assets/images/{sub_dir}/{aid}.png"
+                local_img = old_img_map.get(aid) or (default_img if (proj / default_img).is_file() else "")
+                merged_rows.append({
+                    "类型": sname,
+                    "编号": aid,
+                    "名称": name,
+                    "重要度": rmap.get("重要度", ""),
+                    "造型/状态": rmap.get("造型/状态", ""),
+                    "出现集/场": rmap.get("出现集/场", ""),
+                    "出现次数": rmap.get("出现次数", ""),
+                    "剧本依据": rmap.get("剧本依据", ""),
+                    "连戏要点": rmap.get("连戏要点", ""),
+                    "制作": rmap.get("制作", "制作"),
+                    "状态": rmap.get("状态", ""),
+                    "参考": rmap.get("参考", ""),
+                    "Prompt": prompt_val,
+                    "设置": rmap.get("设置", ""),
+                    "文件名": rmap.get("文件名", f"{aid}.png"),
+                    "资产图": local_img,
+                    "备注": rmap.get("备注", ""),
+                })
+
+    if not merged_rows:
+        print(json.dumps({"ok": False, "error": "未能从飞书表格读取到有效的场景/角色/道具行，请检查工作表名是否完整。"}, ensure_ascii=False))
+        return 1
+
+    proj_name = ((state.get("project") or {}).get("name") or proj.name).strip() or proj.name
+    out_csv = existing_csv or (proj / "01_assets" / "sheets" / f"{proj_name}_资产表.csv")
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_csv, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=unified_cols)
+        writer.writeheader()
+        writer.writerows(merged_rows)
+
+    if state_file.is_file():
+        st = safe_read_json(state_file) or {}
+        st.setdefault("sheet", {})
+        st["sheet"]["kind"] = "local+feishu"
+        st["sheet"]["synced_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        state_file.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(json.dumps({
+        "ok": True,
+        "rows_pulled": len(merged_rows),
+        "prompts_updated": prompts_updated,
+        "csv_path": str(out_csv),
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_feishu_update_single(project_dir: str, lark_bin: str, asset_id: str, file_path: str = "") -> int:
+    import tempfile
+
+    proj = Path(project_dir).resolve()
+    state = safe_read_json(proj / "state" / "pipeline_state.json") or {}
+    sheet_url = ((state.get("sheet") or {}).get("url") or "").strip()
+    if not sheet_url:
+        print(json.dumps({"ok": True, "skipped": True, "reason": "项目尚未绑定飞书表格"}, ensure_ascii=False))
+        return 0
+
+    base_id = re.sub(r"(\.board|\.sheet)$", "", asset_id.strip(), flags=re.IGNORECASE)
+    img_path = Path(file_path).resolve() if file_path else None
+
+    with tempfile.TemporaryDirectory(prefix="jy_feishu_one_") as tmp:
+        tdir = Path(tmp)
+        target_sheet = None
+        target_row = -1
+        headers: list[str] = []
+
+        for sname in ("场景", "角色", "道具"):
+            rc, res, _ = _run_lark_json(
+                lark_bin,
+                ["sheets", "+csv-get", "--as", "user", "--url", sheet_url, "--sheet-name", sname],
+                cwd=tdir,
+            )
+            if rc != 0 or res.get("ok") is False:
+                continue
+            rows = _parse_lark_csv_text(res)
+            if len(rows) < 2:
+                continue
+            hdrs = [h.strip() for h in rows[0]]
+            id_col = hdrs.index("编号") if "编号" in hdrs else 0
+            for r_i, r in enumerate(rows[1:], start=2):
+                val = r[id_col].strip() if id_col < len(r) else ""
+                if val == base_id or val == asset_id:
+                    target_sheet = sname
+                    target_row = r_i
+                    headers = hdrs
+                    break
+            if target_sheet:
+                break
+
+        if not target_sheet or target_row < 2:
+            print(json.dumps({"ok": True, "skipped": True, "reason": f"飞书表格中未找到编号 {base_id}"}, ensure_ascii=False))
+            return 0
+
+        updated_image = False
+        updated_prompt = False
+
+        # 更新 Prompt（如果存在最新本地提示词文件）
+        pfile = proj / "01_assets" / "prompts" / f"{base_id}.txt"
+        if pfile.is_file() and "Prompt" in headers:
+            ptxt = pfile.read_text(encoding="utf-8", errors="replace").strip()
+            if ptxt:
+                pcol = _col_letter(headers.index("Prompt"))
+                writes = [{"sheet_name": target_sheet, "range": f"{pcol}{target_row}", "cells": [[{"value": ptxt}]]}]
+                if "状态" in headers:
+                    scol = _col_letter(headers.index("状态"))
+                    writes.append({"sheet_name": target_sheet, "range": f"{scol}{target_row}", "cells": [[{"value": "已生成"}]]})
+                (tdir / "writes.json").write_text(json.dumps(writes, ensure_ascii=False), encoding="utf-8")
+                rc_p, res_p, _ = _run_lark_json(
+                    lark_bin,
+                    ["sheets", "+cells-set", "--as", "user", "--url", sheet_url, "--writes", "@./writes.json"],
+                    cwd=tdir,
+                )
+                updated_prompt = (rc_p == 0 and res_p.get("ok") is not False)
+
+        # 更新资产图单元格（如果是精修三视图或正式成图）
+        if img_path and img_path.is_file() and "资产图" in headers and not asset_id.endswith(".board"):
+            icol = _col_letter(headers.index("资产图"))
+            rel_thumb = _prepare_feishu_thumb(img_path, tdir / "thumbs", "single")
+            rc_i, res_i, _ = _run_lark_json(
+                lark_bin,
+                ["sheets", "+cells-set-image", "--as", "user", "--url", sheet_url, "--sheet-name", target_sheet, "--range", f"{icol}{target_row}", "--image", rel_thumb],
+                cwd=tdir,
+            )
+            updated_image = (rc_i == 0 and res_i.get("ok") is not False)
+
+    print(json.dumps({
+        "ok": True,
+        "sheet": target_sheet,
+        "row": target_row,
+        "updated_image": updated_image,
+        "updated_prompt": updated_prompt,
+    }, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print(json.dumps({"ok": False, "error": "缺少命令参数"}, ensure_ascii=False))
@@ -992,6 +1523,25 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": "参数不足: sync-canvas-version <project_dir> <file_path> <dreamina_bin> [asset_id]"}, ensure_ascii=False))
             return 2
         return cmd_sync_canvas_version(rest[0], rest[1], rest[2], rest[3] if len(rest) > 3 else "")
+
+    if cmd == "feishu-sync-push":
+        if len(rest) < 2:
+            print(json.dumps({"ok": False, "error": "参数不足: feishu-sync-push <project_dir> <lark_bin> [--skip-images]"}, ensure_ascii=False))
+            return 2
+        skip_img = "--skip-images" in rest[2:]
+        return cmd_feishu_sync_push(rest[0], rest[1], skip_images=skip_img)
+
+    if cmd == "feishu-sync-pull":
+        if len(rest) < 2:
+            print(json.dumps({"ok": False, "error": "参数不足: feishu-sync-pull <project_dir> <lark_bin>"}, ensure_ascii=False))
+            return 2
+        return cmd_feishu_sync_pull(rest[0], rest[1])
+
+    if cmd == "feishu-update-single":
+        if len(rest) < 3:
+            print(json.dumps({"ok": False, "error": "参数不足: feishu-update-single <project_dir> <lark_bin> <asset_id> [file_path]"}, ensure_ascii=False))
+            return 2
+        return cmd_feishu_update_single(rest[0], rest[1], rest[2], rest[3] if len(rest) > 3 else "")
 
     if cmd in ALLOWED_SCRIPTS:
         sdir = scripts_dir()

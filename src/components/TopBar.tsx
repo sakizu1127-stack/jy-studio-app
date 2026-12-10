@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   FolderOpen,
   RefreshCw,
+  QrCode,
 } from "lucide-react";
 import {
   GATE_SHORT_LABELS,
@@ -13,6 +14,7 @@ import {
   RUN_MODE_LABELS,
   getGateBudgetSummary,
   type DreaminaCreditsInfo,
+  type FeishuStatusInfo,
   type ProjectSnapshot,
 } from "../types/pipeline";
 
@@ -22,7 +24,9 @@ interface TopBarProps {
   loading: boolean;
   dreaminaCredits?: DreaminaCreditsInfo | null;
   creditsLoading?: boolean;
+  feishuStatus?: FeishuStatusInfo | null;
   onRefreshCredits?: () => void;
+  onOpenFeishuAuth?: () => void;
   onToggleCanvas: (v: boolean) => void;
   onOpenGate: (gateId: string) => void;
   onOpenProject: () => void;
@@ -38,7 +42,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   loading,
   dreaminaCredits,
   creditsLoading,
+  feishuStatus,
   onRefreshCredits,
+  onOpenFeishuAuth,
   onToggleCanvas,
   onOpenGate,
   onOpenProject,
@@ -142,8 +148,29 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       )}
 
-      {/* 右侧：积分预算 + 审批主按钮 */}
+      {/* 右侧：飞书扫码接入 + 积分预算 + 审批主按钮 */}
       <div className="flex items-center gap-2 shrink-0">
+        <button
+          onClick={onOpenFeishuAuth}
+          title={
+            feishuStatus?.logged_in
+              ? `飞书已接入（${feishuStatus.user_name || "已登录"}），点击管理扫码授权或退出`
+              : "点击打开飞书扫码接入弹窗（开通本地 + 飞书双表协同）"
+          }
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs whitespace-nowrap shrink-0 transition ${
+            feishuStatus?.logged_in
+              ? "bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-400/35 text-emerald-200"
+              : "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-400/40 text-cyan-200"
+          }`}
+        >
+          <QrCode className="w-3.5 h-3.5 shrink-0" />
+          <span className="font-medium">
+            {feishuStatus?.logged_in
+              ? `飞书 · ${feishuStatus.user_name || "已连接"}`
+              : "飞书扫码接入"}
+          </span>
+        </button>
+
         {st && (
           <>
             <button

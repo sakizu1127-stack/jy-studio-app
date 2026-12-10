@@ -33,6 +33,8 @@ pub struct AppSettings {
     pub suno_api_mode: String,
     pub update_manifest_url: String,
     #[serde(default)]
+    pub lark_cli_path: String,
+    #[serde(default)]
     pub stage_skill_overrides: HashMap<String, String>,
 }
 
@@ -56,6 +58,7 @@ impl Default for AppSettings {
             suno_api_key: String::new(),
             suno_api_mode: "suno_proxy".to_string(),
             update_manifest_url: "https://github.com/sakizu1127-stack/jy-studio-app/releases/latest/download/latest.json".to_string(),
+            lark_cli_path: String::new(),
             stage_skill_overrides: HashMap::new(),
         }
     }
@@ -105,6 +108,10 @@ pub struct UpdateCheckResult {
 struct WatcherState {
     watcher: Mutex<Option<RecommendedWatcher>>,
     watched_dir: Mutex<Option<String>>,
+}
+
+struct FeishuInitState {
+    child: Mutex<Option<std::process::Child>>,
 }
 
 struct MusicWatchTarget {
@@ -841,6 +848,601 @@ async fn get_dreamina_credits(app: AppHandle) -> Result<DreaminaCreditsInfo, Str
     .map_err(|e| e.to_string())?;
 
     Ok(info)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FeishuStatusInfo {
+    installed: bool,
+    bin_path: Option<String>,
+    configured: bool,
+    logged_in: bool,
+    user_name: Option<String>,
+    user_open_id: Option<String>,
+    app_id: Option<String>,
+    expires_at: Option<String>,
+    refresh_expires_at: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FeishuQrSession {
+    ok: bool,
+    stage: String,
+    url: String,
+    device_code: Option<String>,
+    qr_data_url: Option<String>,
+    expires_in: Option<u64>,
+    message: String,
+}
+
+fn encode_base64_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn resolve_lark_cli(settings: &AppSettings) -> Option<String> {
+    if !settings.lark_cli_path.trim().is_empty() && Path::new(settings.lark_cli_path.trim()).is_file() {
+        return Some(settings.lark_cli_path.trim().to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let cand = PathBuf::from(&appdata).join("npm").join("lark-cli.cmd");
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().to_string());
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            for cand in [
+                home.join("AppData").join("Roaming").join("npm").join("lark-cli.cmd"),
+                home.join(".local").join("bin").join("lark-cli.exe"),
+                home.join("bin").join("lark-cli.exe"),
+            ] {
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().to_string());
+                }
+            }
+        }
+        let mut probe = Command::new("where");
+        probe.arg("lark-cli").creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = probe.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                        if trimmed.to_lowercase().ends_with(".cmd") || trimmed.to_lowercase().ends_with(".exe") {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cands: Vec<PathBuf> = vec![
+            PathBuf::from("/opt/homebrew/bin/lark-cli"),
+            PathBuf::from("/usr/local/bin/lark-cli"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            cands.push(home.join(".local").join("node").join("bin").join("lark-cli"));
+            cands.push(home.join(".npm-global").join("bin").join("lark-cli"));
+            cands.push(home.join(".local").join("bin").join("lark-cli"));
+            cands.push(home.join("bin").join("lark-cli"));
+        }
+        for c in cands {
+            if c.is_file() {
+                return Some(c.to_string_lossy().to_string());
+            }
+        }
+        let mut probe = Command::new("which");
+        probe.arg("lark-cli");
+        #[cfg(target_os = "macos")]
+        probe.env("PATH", enriched_macos_path());
+        if let Ok(out) = probe.output() {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() && Path::new(&p).is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn spawn_lark_cli_capture(bin: &str, args: &[String], cwd: Option<&str>) -> CmdResult {
+    let low = bin.to_lowercase();
+    let is_cmd_script = cfg!(target_os = "windows") && (low.ends_with(".cmd") || low.ends_with(".bat") || low == "lark-cli");
+    let mut cmd = if is_cmd_script {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(bin).args(args);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(args);
+        c
+    };
+    cmd.env("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1");
+    cmd.env("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1");
+    cmd.env("PYTHONUTF8", "1");
+    #[cfg(target_os = "macos")]
+    cmd.env("PATH", enriched_macos_path());
+    if let Some(dir) = cwd {
+        if Path::new(dir).is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let full_cmd = format!("{bin} {}", args.join(" "));
+    match cmd.output() {
+        Ok(out) => CmdResult {
+            ok: out.status.success(),
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            command: full_cmd,
+        },
+        Err(e) => CmdResult {
+            ok: false,
+            code: -1,
+            stdout: String::new(),
+            stderr: format!("无法启动 lark-cli: {e}"),
+            command: full_cmd,
+        },
+    }
+}
+
+fn generate_lark_qr_data_url(bin: &str, url: &str) -> Option<String> {
+    let tmp_dir = std::env::temp_dir();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let fname = format!("jy_feishu_qr_{ts}.png");
+    let full_path = tmp_dir.join(&fname);
+    let args = vec![
+        "auth".to_string(),
+        "qrcode".to_string(),
+        url.to_string(),
+        "--output".to_string(),
+        fname,
+    ];
+    let res = spawn_lark_cli_capture(bin, &args, Some(&tmp_dir.to_string_lossy()));
+    if !res.ok || !full_path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&full_path).ok();
+    let _ = fs::remove_file(&full_path);
+    bytes.map(|b| format!("data:image/png;base64,{}", encode_base64_bytes(&b)))
+}
+
+#[tauri::command]
+async fn get_feishu_status() -> Result<FeishuStatusInfo, String> {
+    let settings = read_settings_inner();
+    let info = tokio::task::spawn_blocking(move || {
+        let Some(bin) = resolve_lark_cli(&settings) else {
+            return FeishuStatusInfo {
+                installed: false,
+                bin_path: None,
+                configured: false,
+                logged_in: false,
+                user_name: None,
+                user_open_id: None,
+                app_id: None,
+                expires_at: None,
+                refresh_expires_at: None,
+                error: Some("本机尚未安装飞书 CLI（lark-cli）".to_string()),
+            };
+        };
+        let args = vec![
+            "auth".to_string(),
+            "status".to_string(),
+            "--json".to_string(),
+            "--verify".to_string(),
+        ];
+        let res = spawn_lark_cli_capture(&bin, &args, None);
+        let raw = if !res.stdout.trim().is_empty() {
+            res.stdout.trim()
+        } else {
+            res.stderr.trim()
+        };
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let subtype = parsed
+                .pointer("/error/subtype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let msg = parsed
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("飞书尚未完成应用凭证配置")
+                .to_string();
+            return FeishuStatusInfo {
+                installed: true,
+                bin_path: Some(bin),
+                configured: subtype != "not_configured",
+                logged_in: false,
+                user_name: None,
+                user_open_id: None,
+                app_id: None,
+                expires_at: None,
+                refresh_expires_at: None,
+                error: Some(msg),
+            };
+        }
+        let app_id = parsed.get("appId").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let user_node = parsed.pointer("/identities/user");
+        let user_status = user_node
+            .and_then(|u| u.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let token_status = user_node
+            .and_then(|u| u.get("tokenStatus"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let logged_in = user_status == "ready" && (token_status == "valid" || token_status.is_empty());
+        let user_name = user_node
+            .and_then(|u| u.get("userName"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let user_open_id = user_node
+            .and_then(|u| u.get("openId"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let expires_at = user_node
+            .and_then(|u| u.get("expiresAt"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let refresh_expires_at = user_node
+            .and_then(|u| u.get("refreshExpiresAt"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        FeishuStatusInfo {
+            installed: true,
+            bin_path: Some(bin),
+            configured: app_id.is_some(),
+            logged_in,
+            user_name,
+            user_open_id,
+            app_id,
+            expires_at,
+            refresh_expires_at,
+            error: if logged_in {
+                None
+            } else {
+                Some("应用凭证已就绪，请扫码完成飞书用户登录授权".to_string())
+            },
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(info)
+}
+
+#[tauri::command]
+async fn feishu_start_config_init(state: State<'_, FeishuInitState>) -> Result<FeishuQrSession, String> {
+    let settings = read_settings_inner();
+    let Some(bin) = resolve_lark_cli(&settings) else {
+        return Err("未检测到飞书 CLI（lark-cli），请先安装 @larksuite/cli".to_string());
+    };
+    // 清理上一次残留的 config init 进程
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut old) = guard.take() {
+            let _ = old.kill();
+        }
+    }
+
+    let bin_clone = bin.clone();
+    let (mut child, found_url) = tokio::task::spawn_blocking(move || -> Result<(std::process::Child, String), String> {
+        use std::io::{BufRead, BufReader};
+        let low = bin_clone.to_lowercase();
+        let is_cmd_script = cfg!(target_os = "windows") && (low.ends_with(".cmd") || low.ends_with(".bat") || low == "lark-cli");
+        let mut cmd = if is_cmd_script {
+            let mut c = Command::new("cmd");
+            c.args(["/C", &bin_clone, "config", "init", "--new"]);
+            c
+        } else {
+            let mut c = Command::new(&bin_clone);
+            c.args(["config", "init", "--new"]);
+            c
+        };
+        cmd.env("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1");
+        cmd.env("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1");
+        #[cfg(target_os = "macos")]
+        cmd.env("PATH", enriched_macos_path());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|e| format!("启动飞书应用初始化失败: {e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "无法读取飞书初始化输出".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut url = String::new();
+        for _ in 0..80 {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            if let Some(idx) = line.find("https://") {
+                let candidate = line[idx..].trim().split_whitespace().next().unwrap_or("").to_string();
+                if candidate.contains("feishu.cn") || candidate.contains("larkoffice.com") {
+                    url = candidate;
+                    break;
+                }
+            }
+        }
+        // 在后台继续消费 stdout 防止管道写满阻塞，直到用户扫码完毕进程自行退出
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+                sink.clear();
+            }
+        });
+        if url.is_empty() {
+            let _ = child.kill();
+            return Err("未能从 lark-cli config init 获取到授权链接，请检查网络连接。".to_string());
+        }
+        Ok((child, url))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // 托管子进程句柄
+    if let Ok(mut guard) = state.child.lock() {
+        *guard = Some(child);
+    } else {
+        let _ = child.kill();
+    }
+
+    let url_clone = found_url.clone();
+    let qr_data_url = tokio::task::spawn_blocking(move || generate_lark_qr_data_url(&bin, &url_clone))
+        .await
+        .ok()
+        .flatten();
+
+    Ok(FeishuQrSession {
+        ok: true,
+        stage: "config_init".to_string(),
+        url: found_url,
+        device_code: None,
+        qr_data_url,
+        expires_in: Some(300),
+        message: "请用手机飞书扫码或点「浏览器打开」，确认创建个人飞书 CLI 应用凭证。".to_string(),
+    })
+}
+
+#[tauri::command]
+async fn feishu_start_login() -> Result<FeishuQrSession, String> {
+    let settings = read_settings_inner();
+    let Some(bin) = resolve_lark_cli(&settings) else {
+        return Err("未检测到飞书 CLI（lark-cli），请先安装 @larksuite/cli".to_string());
+    };
+    tokio::task::spawn_blocking(move || {
+        let args = vec![
+            "auth".to_string(),
+            "login".to_string(),
+            "--domain".to_string(),
+            "sheets".to_string(),
+            "--domain".to_string(),
+            "drive".to_string(),
+            "--domain".to_string(),
+            "docs".to_string(),
+            "--no-wait".to_string(),
+            "--json".to_string(),
+        ];
+        let res = spawn_lark_cli_capture(&bin, &args, None);
+        let raw = if !res.stdout.trim().is_empty() {
+            res.stdout.trim()
+        } else {
+            res.stderr.trim()
+        };
+        let parsed: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| format!("解析飞书登录响应失败: {e} ({raw})"))?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let msg = parsed
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("发起飞书授权失败");
+            return Err(msg.to_string());
+        }
+        let url = parsed
+            .get("verification_url")
+            .or_else(|| parsed.get("verification_uri_complete"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let device_code = parsed
+            .get("device_code")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let expires_in = parsed.get("expires_in").and_then(|v| v.as_u64());
+        if url.is_empty() || device_code.is_none() {
+            return Err(format!("未获取到飞书授权链接或 device_code: {raw}"));
+        }
+        let qr_data_url = generate_lark_qr_data_url(&bin, &url);
+        Ok(FeishuQrSession {
+            ok: true,
+            stage: "user_login".to_string(),
+            url,
+            device_code,
+            qr_data_url,
+            expires_in,
+            message: "请用手机飞书扫码或点「浏览器打开」完成授权，确认后再点下方「我已完成扫码」按钮。".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn feishu_finish_login(device_code: String) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let Some(bin) = resolve_lark_cli(&settings) else {
+        return Err("未检测到飞书 CLI（lark-cli）".to_string());
+    };
+    tokio::task::spawn_blocking(move || {
+        let args = vec![
+            "auth".to_string(),
+            "login".to_string(),
+            "--device-code".to_string(),
+            device_code,
+            "--json".to_string(),
+        ];
+        let res = spawn_lark_cli_capture(&bin, &args, None);
+        let raw = if !res.stdout.trim().is_empty() {
+            res.stdout.trim()
+        } else {
+            res.stderr.trim()
+        };
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let err = val
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("授权尚未完成，请在手机/浏览器确认后重试");
+                return Err(err.to_string());
+            }
+            return Ok(val);
+        }
+        if !res.ok {
+            return Err(format!("确认飞书登录失败: {raw}"));
+        }
+        Ok(serde_json::json!({ "ok": true }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn feishu_logout() -> Result<bool, String> {
+    let settings = read_settings_inner();
+    let Some(bin) = resolve_lark_cli(&settings) else {
+        return Ok(true);
+    };
+    tokio::task::spawn_blocking(move || {
+        let args = vec!["auth".to_string(), "logout".to_string(), "--json".to_string()];
+        let _ = spawn_lark_cli_capture(&bin, &args, None);
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn feishu_sync_push(
+    app: AppHandle,
+    project_dir: String,
+    skip_images: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let (prog, mut args) = resolve_sidecar(&app, &settings)?;
+    let Some(lark_bin) = resolve_lark_cli(&settings) else {
+        return Err("本机尚未安装飞书 CLI（lark-cli），请先点击顶部「接入飞书」查看安装与扫码引导。".to_string());
+    };
+    args.push("feishu-sync-push".to_string());
+    args.push(project_dir.clone());
+    args.push(lark_bin);
+    if skip_images.unwrap_or(false) {
+        args.push("--skip-images".to_string());
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        spawn_command_capture(&prog, &args, Some(project_dir.as_str()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let trimmed = res.stdout.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(val.get("error").and_then(|v| v.as_str()).unwrap_or("同步至飞书表格失败").to_string());
+        }
+        return Ok(val);
+    }
+    Err(format!("同步至飞书表格失败: {}", if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }))
+}
+
+#[tauri::command]
+async fn feishu_sync_pull(app: AppHandle, project_dir: String) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let (prog, mut args) = resolve_sidecar(&app, &settings)?;
+    let Some(lark_bin) = resolve_lark_cli(&settings) else {
+        return Err("本机尚未安装飞书 CLI（lark-cli）".to_string());
+    };
+    args.push("feishu-sync-pull".to_string());
+    args.push(project_dir.clone());
+    args.push(lark_bin);
+    let res = tokio::task::spawn_blocking(move || {
+        spawn_command_capture(&prog, &args, Some(project_dir.as_str()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let trimmed = res.stdout.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(val.get("error").and_then(|v| v.as_str()).unwrap_or("从飞书表格拉取失败").to_string());
+        }
+        return Ok(val);
+    }
+    Err(format!("从飞书表格拉取失败: {}", if !res.stderr.trim().is_empty() { res.stderr } else { res.stdout }))
+}
+
+#[tauri::command]
+async fn feishu_update_single_asset(
+    app: AppHandle,
+    project_dir: String,
+    asset_id: String,
+    file_path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let (prog, mut args) = resolve_sidecar(&app, &settings)?;
+    let Some(lark_bin) = resolve_lark_cli(&settings) else {
+        return Ok(serde_json::json!({ "ok": true, "skipped": true, "reason": "未安装飞书 CLI" }));
+    };
+    args.push("feishu-update-single".to_string());
+    args.push(project_dir.clone());
+    args.push(lark_bin);
+    args.push(asset_id);
+    if let Some(fp) = file_path {
+        if !fp.trim().is_empty() {
+            args.push(fp);
+        }
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        spawn_command_capture(&prog, &args, Some(project_dir.as_str()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let trimmed = res.stdout.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(val);
+    }
+    Ok(serde_json::json!({ "ok": false, "error": res.stderr }))
 }
 
 #[tauri::command]
@@ -2671,11 +3273,22 @@ pub fn run() {
             watcher: Mutex::new(None),
             target: Arc::new(Mutex::new(None)),
         })
+        .manage(FeishuInitState {
+            child: Mutex::new(None),
+        })
         .invoke_handler(tauri::generate_handler![
             scan_project,
             run_pipeline_script,
             run_dreamina_cli,
             get_dreamina_credits,
+            get_feishu_status,
+            feishu_start_config_init,
+            feishu_start_login,
+            feishu_finish_login,
+            feishu_logout,
+            feishu_sync_push,
+            feishu_sync_pull,
+            feishu_update_single_asset,
             list_asset_versions,
             switch_asset_version,
             archive_extra_asset_version,
