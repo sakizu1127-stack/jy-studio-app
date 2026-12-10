@@ -864,6 +864,44 @@ async fn read_skill(app: AppHandle, name: String) -> Result<serde_json::Value, S
 }
 
 #[tauri::command]
+async fn import_skills(
+    app: AppHandle,
+    source_path: String,
+    targets: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
+    let settings = read_settings_inner();
+    let (prog, mut args) = resolve_sidecar(&app, &settings)?;
+    args.push("import-skills".to_string());
+    args.push(source_path);
+    let csv = targets
+        .filter(|t| !t.is_empty())
+        .map(|t| t.join(","))
+        .unwrap_or_else(|| "agents,codex,claude".to_string());
+    args.push(csv);
+    let res = tokio::task::spawn_blocking(move || spawn_command_capture(&prog, &args, None))
+        .await
+        .map_err(|e| e.to_string())?;
+    let trimmed = res.stdout.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("导入/更新 Skill 失败")
+                .to_string();
+            return Err(err);
+        }
+        return Ok(val);
+    }
+    let msg = if !res.stderr.trim().is_empty() {
+        res.stderr.trim().to_string()
+    } else {
+        res.stdout.trim().to_string()
+    };
+    Err(format!("导入/更新 Skill 失败: {msg}"))
+}
+
+#[tauri::command]
 fn watch_project(
     app: AppHandle,
     state: State<'_, WatcherState>,
@@ -2641,6 +2679,7 @@ pub fn run() {
             sync_canvas_asset_version,
             list_skills,
             read_skill,
+            import_skills,
             watch_project,
             read_text_file,
             write_text_file,

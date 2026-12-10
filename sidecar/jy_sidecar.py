@@ -262,17 +262,210 @@ def cmd_scan(project_dir_str: str) -> int:
     return 0
 
 
+def _extract_skill_version(skill_md: Path) -> str:
+    txt = safe_read_text(skill_md, 1600)
+    m = re.search(r"\bv\d+\.\d+(?:\.\d+)?\b", txt, flags=re.IGNORECASE)
+    return m.group(0) if m else ""
+
+
 def cmd_list_skills() -> int:
+    bundled_root = (resource_root() / "bundled_skills").resolve()
     items = []
-    for name in SKILL_NAMES:
-        p = locate_skill(name)
-        items.append({
+    seen = set()
+
+    def build_entry(name: str, p: Path | None, is_core: bool) -> dict:
+        source = "missing"
+        mtime = 0
+        version = ""
+        if p and p.is_file():
+            try:
+                p.resolve().relative_to(bundled_root)
+                source = "bundled"
+            except Exception:
+                source = "external"
+            try:
+                mtime = int(p.stat().st_mtime)
+            except Exception:
+                mtime = 0
+            version = _extract_skill_version(p)
+        return {
             "name": name,
             "found": p is not None,
             "path": str(p) if p else None,
-        })
-    print(json.dumps({"ok": True, "skills": items}, ensure_ascii=False))
+            "source": source,
+            "mtime": mtime,
+            "version": version,
+            "is_core": is_core,
+        }
+
+    for name in SKILL_NAMES:
+        seen.add(name)
+        items.append(build_entry(name, locate_skill(name), True))
+
+    # 额外列出 ~/.agents/skills 下用户自行导入的非内置扩展 Skill
+    ext_root = Path.home() / ".agents" / "skills"
+    if ext_root.is_dir():
+        for child in sorted(ext_root.iterdir(), key=lambda x: x.name.lower()):
+            if not child.is_dir() or child.name.startswith(".") or child.name in seen:
+                continue
+            md = child / "SKILL.md"
+            if md.is_file():
+                seen.add(child.name)
+                items.append(build_entry(child.name, md, False))
+
+    print(json.dumps({
+        "ok": True,
+        "skills_home": str(ext_root),
+        "skills": items,
+    }, ensure_ascii=False))
     return 0
+
+
+def _collect_skill_dirs(root_dir: Path, max_depth: int = 5) -> list[Path]:
+    skip_names = {"__macosx", ".git", ".svn", "node_modules", "skills_backup", ".idea", "__pycache__"}
+    found: list[Path] = []
+
+    def walk(cur: Path, depth: int) -> None:
+        if depth > max_depth or not cur.is_dir():
+            return
+        if (cur / "SKILL.md").is_file():
+            found.append(cur)
+            return
+        for child in sorted(cur.iterdir(), key=lambda x: x.name.lower()):
+            if not child.is_dir():
+                continue
+            if child.name.startswith(".") or child.name.lower() in skip_names:
+                continue
+            walk(child, depth + 1)
+
+    walk(root_dir, 0)
+    return found
+
+
+def cmd_import_skills(source_path_str: str, targets_csv: str = "agents,codex,claude") -> int:
+    import datetime
+    import shutil
+    import tempfile
+    import zipfile
+
+    src = Path(source_path_str).expanduser().resolve()
+    if not src.exists():
+        print(json.dumps({"ok": False, "error": f"所选路径不存在: {src}"}, ensure_ascii=False))
+        return 1
+
+    home = Path.home()
+    target_map = {
+        "agents": home / ".agents" / "skills",
+        "codex": home / ".codex" / "skills",
+        "claude": home / ".claude" / "skills",
+    }
+    wanted_keys = [k.strip().lower() for k in targets_csv.split(",") if k.strip().lower() in target_map]
+    if not wanted_keys:
+        wanted_keys = ["agents"]
+    target_roots = [(k, target_map[k]) for k in wanted_keys]
+
+    temp_ctx = None
+    scan_root = src
+    try:
+        if src.is_file():
+            if src.suffix.lower() != ".zip":
+                print(json.dumps({"ok": False, "error": "仅支持导入文件夹或 .zip 压缩包"}, ensure_ascii=False))
+                return 1
+            temp_ctx = tempfile.TemporaryDirectory(prefix="jy_skill_import_")
+            extract_root = Path(temp_ctx.name)
+            with zipfile.ZipFile(src, "r") as zf:
+                for info in zf.infolist():
+                    raw_name = info.filename
+                    # 兼容 Windows GBK 打包且未置 UTF-8 标记的 ZIP 中文路径
+                    if not (info.flag_bits & 0x800):
+                        try:
+                            raw_name = raw_name.encode("cp437").decode("gbk")
+                        except Exception:
+                            try:
+                                raw_name = raw_name.encode("cp437").decode("utf-8")
+                            except Exception:
+                                pass
+                    rel = Path(raw_name)
+                    if rel.is_absolute() or ".." in rel.parts:
+                        continue
+                    if any(part.lower() == "__macosx" for part in rel.parts):
+                        continue
+                    dest_p = (extract_root / rel).resolve()
+                    try:
+                        dest_p.relative_to(extract_root.resolve())
+                    except Exception:
+                        continue
+                    if info.is_dir():
+                        dest_p.mkdir(parents=True, exist_ok=True)
+                    else:
+                        dest_p.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as rf, open(dest_p, "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+            scan_root = extract_root
+
+        skill_dirs = _collect_skill_dirs(scan_root)
+        if not skill_dirs:
+            print(json.dumps({
+                "ok": False,
+                "error": "未在所选文件夹或压缩包中找到包含 SKILL.md 的有效 Skill 目录，请确认选对了路径。",
+            }, ensure_ascii=False))
+            return 1
+
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_root = home / ".agents" / "skills_backup" / ts
+        backed_up_names: set[str] = set()
+        backup_used = False
+
+        imported_items = []
+        ignore_fn = shutil.ignore_patterns(".DS_Store", "__pycache__", "*.pyc", ".git")
+
+        for sdir in skill_dirs:
+            skill_name = sdir.name.strip()
+            if not skill_name or skill_name.startswith("."):
+                continue
+            ver = _extract_skill_version(sdir / "SKILL.md")
+            existed_any = False
+
+            for _, troot in target_roots:
+                troot.mkdir(parents=True, exist_ok=True)
+                dest = (troot / skill_name).resolve()
+                # 防止用户误选目标目录本身原地覆盖自己导致删除
+                if dest == sdir.resolve():
+                    existed_any = True
+                    continue
+                if dest.exists():
+                    existed_any = True
+                    if skill_name not in backed_up_names:
+                        backup_root.mkdir(parents=True, exist_ok=True)
+                        shutil.copytree(dest, backup_root / skill_name, dirs_exist_ok=True, ignore=ignore_fn)
+                        backed_up_names.add(skill_name)
+                        backup_used = True
+                    shutil.rmtree(dest, ignore_errors=False)
+                shutil.copytree(sdir, dest, ignore=ignore_fn)
+
+            imported_items.append({
+                "name": skill_name,
+                "version": ver,
+                "action": "updated" if existed_any else "installed",
+            })
+
+        print(json.dumps({
+            "ok": True,
+            "count": len(imported_items),
+            "imported": imported_items,
+            "targets": [str(r) for _, r in target_roots],
+            "backup_dir": str(backup_root) if backup_used else None,
+        }, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"导入/更新 Skill 失败: {exc}"}, ensure_ascii=False))
+        return 1
+    finally:
+        if temp_ctx is not None:
+            try:
+                temp_ctx.cleanup()
+            except Exception:
+                pass
 
 
 def cmd_read_skill(name: str) -> int:
@@ -772,6 +965,12 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": "缺少 Skill 名称"}, ensure_ascii=False))
             return 2
         return cmd_read_skill(rest[0])
+
+    if cmd == "import-skills":
+        if not rest:
+            print(json.dumps({"ok": False, "error": "缺少导入源路径"}, ensure_ascii=False))
+            return 2
+        return cmd_import_skills(rest[0], rest[1] if len(rest) > 1 else "agents,codex,claude")
 
     if cmd == "sync-canvas-version":
         if len(rest) < 3:

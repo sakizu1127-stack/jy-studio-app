@@ -11,18 +11,28 @@ import {
   Wifi,
   Music,
   Terminal,
+  FolderUp,
+  FileArchive,
+  FolderOpen,
+  Loader2,
 } from "lucide-react";
 import { SKILL_CN_NAMES, type AiCliStatus, type AppSettings, type CmdResult } from "../types/pipeline";
 import {
   checkAppUpdate,
   detectAiClis,
   downloadAndInstallUpdate,
+  importSkills,
   launchCliAuthLogin,
   listSkills,
   llmChat,
   onUpdateDownloadProgress,
   openExternalUrl,
+  openInExplorer,
+  pickDirectory,
+  pickFiles,
   saveAppSettings,
+  type ImportSkillsResult,
+  type SkillInfoItem,
   type UpdateDownloadProgress,
 } from "../services/tauri";
 
@@ -41,7 +51,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [saved, setSaved] = useState(false);
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<{ ok: boolean; text: string } | null>(null);
-  const [skills, setSkills] = useState<Array<{ name: string; found: boolean; path: string | null }>>([]);
+  const [skills, setSkills] = useState<SkillInfoItem[]>([]);
+  const [skillsHome, setSkillsHome] = useState<string>("");
+  const [skillTargets, setSkillTargets] = useState<Record<"agents" | "codex" | "claude", boolean>>({
+    agents: true,
+    codex: true,
+    claude: true,
+  });
+  const [importingSkill, setImportingSkill] = useState(false);
+  const [skillImportResult, setSkillImportResult] = useState<{
+    ok: boolean;
+    message: string;
+    detail?: ImportSkillsResult;
+  } | null>(null);
   const [cliStatuses, setCliStatuses] = useState<AiCliStatus[]>([]);
   const [cliNotice, setCliNotice] = useState<string>("");
   const [updateInfo, setUpdateInfo] = useState<any>(null);
@@ -74,14 +96,66 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setDraft(settings);
   }, [settings]);
 
-  useEffect(() => {
+  const refreshSkillsList = () => {
     listSkills()
       .then((res) => {
-        if (res.ok) setSkills(res.skills);
+        if (res.ok) {
+          setSkills(res.skills);
+          if (res.skills_home) setSkillsHome(res.skills_home);
+        }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshSkillsList();
     refreshClis();
   }, []);
+
+  const handleImportSkillsFrom = async (mode: "dir" | "zip") => {
+    const selectedTargets = (Object.entries(skillTargets) as Array<["agents" | "codex" | "claude", boolean]>)
+      .filter(([, checked]) => checked)
+      .map(([k]) => k);
+    if (selectedTargets.length === 0) {
+      setSkillImportResult({ ok: false, message: "请至少勾选一个同步目标目录（工作台 / Codex / Claude）。" });
+      return;
+    }
+
+    let pickedPath: string | null = null;
+    if (mode === "dir") {
+      pickedPath = await pickDirectory("选择单个 Skill 文件夹或包含多个 Skill 的总目录");
+    } else {
+      const files = await pickFiles(
+        "选择包含新 Skill 的 ZIP 压缩包（支持单个 Skill 或整套分发包）",
+        [{ name: "ZIP 压缩包", extensions: ["zip"] }],
+        false
+      );
+      pickedPath = files[0] || null;
+    }
+    if (!pickedPath) return;
+
+    setImportingSkill(true);
+    setSkillImportResult(null);
+    try {
+      const res = await importSkills(pickedPath, selectedTargets);
+      refreshSkillsList();
+      const summary = res.imported
+        .map((it) => `${it.name}${it.version ? `(${it.version})` : ""}`)
+        .join("、");
+      setSkillImportResult({
+        ok: true,
+        message: `已成功导入/更新 ${res.count} 个 Skill：${summary}`,
+        detail: res,
+      });
+    } catch (err) {
+      setSkillImportResult({
+        ok: false,
+        message: String(err),
+      });
+    } finally {
+      setImportingSkill(false);
+    }
+  };
 
   const handleSave = async () => {
     await saveAppSettings(draft);
@@ -434,8 +508,91 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </div>
 
-        <div className="pt-2 border-t border-white/10">
-          <div className="text-xs font-medium text-slate-300 mb-2">已加载的精鹰全套核心技能规范（共 {skills.length} 项）</div>
+        <div className="pt-3 border-t border-white/10 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-medium text-slate-200">
+                已加载的精鹰全套核心技能规范（共 {skills.length} 项）
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                本机外部 Skill 优先于软件内置版生效；支持直接选新 Skill 文件夹或 .zip 压缩包一键热更新（旧版自动备份防误覆）。
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={importingSkill}
+                onClick={() => handleImportSkillsFrom("dir")}
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-[11px] font-medium text-white flex items-center gap-1.5"
+              >
+                {importingSkill ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderUp className="w-3.5 h-3.5" />}
+                导入/更新文件夹
+              </button>
+              <button
+                type="button"
+                disabled={importingSkill}
+                onClick={() => handleImportSkillsFrom("zip")}
+                className="px-2.5 py-1.5 rounded-lg bg-cyan-600/85 hover:bg-cyan-500 disabled:opacity-50 text-[11px] font-medium text-white flex items-center gap-1.5"
+              >
+                <FileArchive className="w-3.5 h-3.5" /> 导入 ZIP 压缩包
+              </button>
+              {skillsHome && (
+                <button
+                  type="button"
+                  onClick={() => openInExplorer(skillsHome)}
+                  title={`打开 ${skillsHome}`}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] text-slate-200 flex items-center gap-1"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" /> 打开目录
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 同步目标勾选（可按需只更新工作台，或同时同步给 Codex / Claude） */}
+          <div className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/10 text-[11px]">
+            <span className="text-slate-400 shrink-0">导入同步目标：</span>
+            {([
+              { key: "agents", label: "工作台 / Antigravity (~/.agents/skills)" },
+              { key: "codex", label: "Codex (~/.codex/skills)" },
+              { key: "claude", label: "Claude (~/.claude/skills)" },
+            ] as const).map((t) => (
+              <label key={t.key} className="flex items-center gap-1.5 cursor-pointer text-slate-200 select-none">
+                <input
+                  type="checkbox"
+                  checked={skillTargets[t.key]}
+                  onChange={(e) => setSkillTargets((prev) => ({ ...prev, [t.key]: e.target.checked }))}
+                  className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                />
+                <span>{t.label}</span>
+              </label>
+            ))}
+          </div>
+
+          {skillImportResult && (
+            <div
+              className={`rounded-lg px-3 py-2 text-xs border space-y-1 ${
+                skillImportResult.ok
+                  ? "bg-emerald-500/10 border-emerald-400/35 text-emerald-200"
+                  : "bg-rose-500/10 border-rose-400/35 text-rose-200"
+              }`}
+            >
+              <div className="font-medium">
+                {skillImportResult.ok ? "✅ " : "⚠️ "}
+                {skillImportResult.message}
+              </div>
+              {skillImportResult.detail && (
+                <div className="text-[11px] text-slate-300 font-mono space-y-0.5">
+                  <div>已同步目录：{skillImportResult.detail.targets.join(" | ")}</div>
+                  {skillImportResult.detail.backup_dir && (
+                    <div className="text-slate-400">旧版已自动备份至：{skillImportResult.detail.backup_dir}</div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {skills.map((s) => (
               <div
@@ -443,10 +600,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 title={s.path || s.name}
                 className="px-3 py-2 rounded-lg bg-[#0b0e15] border border-white/5 flex items-center justify-between gap-2 text-xs"
               >
-                <span className="text-slate-200 truncate">{SKILL_CN_NAMES[s.name] || s.name}</span>
+                <div className="min-w-0 flex items-center gap-1.5">
+                  <span className="text-slate-200 truncate">{SKILL_CN_NAMES[s.name] || s.name}</span>
+                  {s.version && (
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono text-cyan-200 shrink-0">
+                      {s.version}
+                    </span>
+                  )}
+                </div>
                 {s.found ? (
-                  <span className="text-emerald-400 flex items-center gap-1 shrink-0 text-[11px]">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> 已就绪
+                  <span
+                    className={`flex items-center gap-1 shrink-0 text-[10px] px-1.5 py-0.5 rounded border ${
+                      s.source === "external"
+                        ? "bg-emerald-500/10 border-emerald-400/30 text-emerald-300"
+                        : "bg-indigo-500/10 border-indigo-400/30 text-indigo-200"
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    {s.source === "external" ? "本机新版" : "软件内置"}
                   </span>
                 ) : (
                   <span className="text-rose-400 flex items-center gap-1 shrink-0 text-[11px]">

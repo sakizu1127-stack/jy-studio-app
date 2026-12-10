@@ -65,9 +65,28 @@ export async function runDreaminaCli(args: string[], cwd?: string): Promise<CmdR
   return await invoke<CmdResult>("run_dreamina_cli", { args, cwd: cwd ?? null });
 }
 
+export interface SkillInfoItem {
+  name: string;
+  found: boolean;
+  path: string | null;
+  source?: "external" | "bundled" | "missing";
+  mtime?: number;
+  version?: string;
+  is_core?: boolean;
+}
+
+export interface ImportSkillsResult {
+  ok: boolean;
+  count: number;
+  imported: Array<{ name: string; version?: string; action: "updated" | "installed" }>;
+  targets: string[];
+  backup_dir?: string | null;
+}
+
 export async function listSkills(): Promise<{
   ok: boolean;
-  skills: Array<{ name: string; found: boolean; path: string | null }>;
+  skills_home?: string;
+  skills: SkillInfoItem[];
 }> {
   return await invoke("list_skills");
 }
@@ -76,6 +95,16 @@ export async function readSkill(
   name: string
 ): Promise<{ ok: boolean; name?: string; path?: string; content?: string; error?: string }> {
   return await invoke("read_skill", { name });
+}
+
+export async function importSkills(
+  sourcePath: string,
+  targets?: string[]
+): Promise<ImportSkillsResult> {
+  return await invoke<ImportSkillsResult>("import_skills", {
+    sourcePath,
+    targets: targets ?? ["agents", "codex", "claude"],
+  });
 }
 
 export async function readTextFile(path: string): Promise<string> {
