@@ -57,6 +57,9 @@ export const FeishuAuthModal: React.FC<FeishuAuthModalProps> = ({
     try {
       const res = await feishuStartConfigInit();
       setSession(res);
+      if (res.url) {
+        void openExternalUrl(res.url).catch(() => {});
+      }
     } catch (err) {
       setErrMsg(String(err));
     } finally {
@@ -71,6 +74,9 @@ export const FeishuAuthModal: React.FC<FeishuAuthModalProps> = ({
     try {
       const res = await feishuStartLogin();
       setSession(res);
+      if (res.url) {
+        void openExternalUrl(res.url).catch(() => {});
+      }
     } catch (err) {
       setErrMsg(String(err));
     } finally {

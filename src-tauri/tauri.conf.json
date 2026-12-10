@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "JY Studio",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "identifier": "com.jystudio.workbench",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "精鹰 AIGC 短剧可视化工作台 v0.4.0",
+        "title": "精鹰 AIGC 短剧可视化工作台 v0.4.1",
         "width": 1440,
         "height": 900,
         "minWidth": 1120,

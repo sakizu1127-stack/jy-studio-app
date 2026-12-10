@@ -1160,15 +1160,17 @@ async fn feishu_start_config_init(state: State<'_, FeishuInitState>) -> Result<F
     let bin_clone = bin.clone();
     let (mut child, found_url) = tokio::task::spawn_blocking(move || -> Result<(std::process::Child, String), String> {
         use std::io::{BufRead, BufReader};
+        use std::sync::mpsc;
+
         let low = bin_clone.to_lowercase();
         let is_cmd_script = cfg!(target_os = "windows") && (low.ends_with(".cmd") || low.ends_with(".bat") || low == "lark-cli");
         let mut cmd = if is_cmd_script {
             let mut c = Command::new("cmd");
-            c.args(["/C", &bin_clone, "config", "init", "--new"]);
+            c.args(["/C", &bin_clone, "config", "init", "--new", "--brand", "feishu"]);
             c
         } else {
             let mut c = Command::new(&bin_clone);
-            c.args(["config", "init", "--new"]);
+            c.args(["config", "init", "--new", "--brand", "feishu"]);
             c
         };
         cmd.env("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1");
@@ -1177,38 +1179,84 @@ async fn feishu_start_config_init(state: State<'_, FeishuInitState>) -> Result<F
         cmd.env("PATH", enriched_macos_path());
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| format!("启动飞书应用初始化失败: {e}"))?;
-        let stdout = child.stdout.take().ok_or_else(|| "无法读取飞书初始化输出".to_string())?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let mut url = String::new();
-        for _ in 0..80 {
-            line.clear();
-            let n = reader.read_line(&mut line).unwrap_or(0);
-            if n == 0 {
-                break;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        let collected_err = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let spawn_reader = |pipe: Option<Box<dyn std::io::Read + Send>>,
+                            tx_c: mpsc::Sender<Result<String, String>>,
+                            err_buf: Arc<Mutex<Vec<String>>>| {
+            if let Some(p) = pipe {
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(p);
+                    let mut line = String::new();
+                    let mut sent = false;
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !trimmed.contains('█') && !trimmed.contains('▀') && !trimmed.contains('▄') {
+                            if let Ok(mut buf) = err_buf.lock() {
+                                if buf.len() < 20 {
+                                    buf.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                        if !sent {
+                            if let Some(idx) = line.find("https://") {
+                                let candidate = line[idx..]
+                                    .trim()
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_string();
+                                if candidate.contains("feishu.cn") || candidate.contains("larkoffice.com") {
+                                    let _ = tx_c.send(Ok(candidate));
+                                    sent = true;
+                                }
+                            }
+                        }
+                    }
+                });
             }
-            if let Some(idx) = line.find("https://") {
-                let candidate = line[idx..].trim().split_whitespace().next().unwrap_or("").to_string();
-                if candidate.contains("feishu.cn") || candidate.contains("larkoffice.com") {
-                    url = candidate;
-                    break;
-                }
+        };
+
+        spawn_reader(
+            stdout.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            tx.clone(),
+            Arc::clone(&collected_err),
+        );
+        spawn_reader(
+            stderr.map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            tx,
+            Arc::clone(&collected_err),
+        );
+
+        let url = match rx.recv_timeout(Duration::from_secs(18)) {
+            Ok(Ok(u)) if !u.is_empty() => u,
+            _ => {
+                let _ = child.kill();
+                let diag = collected_err
+                    .lock()
+                    .map(|v| v.join(" | "))
+                    .unwrap_or_default();
+                let msg = if diag.is_empty() {
+                    "等待飞书返回初始化链接超时（18秒），请检查网络或终端执行 lark-cli config init --new".to_string()
+                } else {
+                    format!("未能获取飞书初始化链接：{diag}")
+                };
+                return Err(msg);
             }
-        }
-        // 在后台继续消费 stdout 防止管道写满阻塞，直到用户扫码完毕进程自行退出
-        std::thread::spawn(move || {
-            let mut sink = String::new();
-            while reader.read_line(&mut sink).unwrap_or(0) > 0 {
-                sink.clear();
-            }
-        });
-        if url.is_empty() {
-            let _ = child.kill();
-            return Err("未能从 lark-cli config init 获取到授权链接，请检查网络连接。".to_string());
-        }
+        };
         Ok((child, url))
     })
     .await
