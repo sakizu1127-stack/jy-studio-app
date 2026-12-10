@@ -40,12 +40,14 @@ interface SettingsPageProps {
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => void;
   onRunDreamina: (title: string, args: string[]) => Promise<CmdResult>;
+  onSkillsChanged?: () => void;
 }
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   settings,
   onUpdateSettings,
   onRunDreamina,
+  onSkillsChanged,
 }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saved, setSaved] = useState(false);
@@ -139,6 +141,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     try {
       const res = await importSkills(pickedPath, selectedTargets);
       refreshSkillsList();
+      onSkillsChanged?.();
       const summary = res.imported
         .map((it) => `${it.name}${it.version ? `(${it.version})` : ""}`)
         .join("、");

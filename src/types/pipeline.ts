@@ -236,6 +236,7 @@ export interface AppSettings {
   suno_api_key: string;
   suno_api_mode: string;
   update_manifest_url: string;
+  stage_skill_overrides?: Record<string, string>;
 }
 
 export interface AiCliStatus {

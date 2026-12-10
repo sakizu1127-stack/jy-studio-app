@@ -1,7 +1,7 @@
 ---
 name: jy-aigc-auto-pipeline
 description: >
-  JY AIGC Auto Pipeline v1.2.0. Runs a short drama from script (plus an optional reference film) to an
+  JY AIGC Auto Pipeline v1.3.0. Runs a short drama from script (plus an optional reference film) to an
   edited cut in one chain: asset list and sheet -> asset prompts -> asset images on a Dreamina (即梦)
   canvas -> character texture refine -> director draft -> per-segment Seedance prompts -> 480p sample
   videos -> rough cut in DaVinci Resolve (XML for Premiere Pro) -> score prompts for Suno and automatic
@@ -11,12 +11,14 @@ description: >
   jy-ai-music-for-suno-prompt, dreamina-canvas-cli), referenced by name and read fresh at its stage, so
   updating those skills never requires a change here. This skill owns the stage order, the user gates, the
   defaults (Seedream 5.5; scenes 21:9, characters 2:3, props 1:1; Seedance 2.5 sample mode, 480p, 9:16),
-  credit budgets, project state and resume, downloads, the built-in checks that every stage, run and
-  file has to pass, the edit plan, the timeline build and the music conform. Use when the user wants the whole chain run, continued or resumed, or names
+  the user's short-drama rhythm rules it hands to the director and segment skills (no shot over 3 s, a
+  long line cut to a listener's reaction close-up, dialogue in close shots), credit budgets, project state
+  and resume, downloads, the built-in checks that every stage, run and file has to pass, the edit plan,
+  the timeline build and the music conform. Use when the user wants the whole chain run, continued or resumed, or names
   this skill. Not for one stage on its own (use that stage's skill). Replies follow the user's language.
   中文触发词: 全自动流水线, 自动化流水线, 精鹰流水线, 全流程, 一条龙, 剧本到成片, 一键成片, 流水线续跑, 继续流水线, jy-aigc-auto-pipeline.
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
 ---
 
 # JY AIGC Auto Pipeline
@@ -38,7 +40,7 @@ Every creative step already has a skill tuned on real results: how a plate is wr
 - ❌ skip a skill's question because the pipeline is automatic → ✅ pass the user's run-mode answer to the skill and let its own rules decide what that waives
 - ❌ put `21:9` or a model name into a prompt → ✅ pass them as the user's platform settings
 
-What this skill owns is everything between the skills: order, gates, defaults, money, state, files, and the mechanical work a script does better than a model (bookkeeping, probing, timeline building, audio rendering).
+What this skill owns is everything between the skills: order, gates, defaults, money, state, files, and the mechanical work a script does better than a model (bookkeeping, probing, timeline building, audio rendering). It also carries the user's short-drama rhythm rules (`references/rhythm.md`): they reach the director and segment skills as the user's instructions for the project, and those skills write; nothing they deliver is recut here to fit a rule.
 
 ---
 
@@ -72,6 +74,7 @@ What this skill owns is everything between the skills: order, gates, defaults, m
 | Texture board | 4:3 at the model's highest resolution (state the real pixel size; the default model has no 4K) |
 | Character sheet | 16:9, 2K |
 | Video | Seedance 2.5 sample mode (样片模式), 480p, 9:16, at most 30 s per segment, one take per segment, no re-rolls |
+| Rhythm | short-drama rules on (`references/rhythm.md`): no shot over 3 s apart from the named holds, one action per shot, a long line cut to a listener, dialogue in close shots, a reaction chain after key information |
 | Timeline | 1080×1920, frame rate read from the clips |
 | Music bed | −20 LUFS, medium ducking, fades 0.5 s in and 1.5 s out (starting points; ears decide) |
 
@@ -120,7 +123,7 @@ Checking is not a step of its own. Three doors the run has to pass anyway do it,
 
 | Door | What it refuses |
 |---|---|
-| `state.py stage <id> in_progress` / `done` | entering before the gate or stage it depends on; leaving while an output is missing, unsaved, unquoted, changed on disk, or out of step with the stage before (a segment whose reference has no image, a shot lost between two segments, a plan built from a sample that was since replaced) |
+| `state.py stage <id> in_progress` / `done` | entering before the gate or stage it depends on; leaving while an output is missing, unsaved, unquoted, changed on disk, or out of step with the stage before (a segment whose reference has no image, a shot lost between two segments, a shot over the length cap that is not a named hold, a plan built from a sample that was since replaced) |
 | `state.py job submit` | the only way to get a submit ID. It refuses without an approved gate, a saved node on the project's canvas, a quote, room in the budget, references read back in the intended order, or when a re-roll is outside the allowance |
 | `state.py job accept` | the only way a downloaded file becomes a result. It checks the file for its kind (format, frame, duration; black, frozen or silent output), then moves, names and records it, and draws the frame sheet for a sample |
 
@@ -154,7 +157,7 @@ Enter a stage with `state.py stage <project> <id> in_progress`, leave it with `d
 3. `preflight.py`. Report only what matters to this run: a missing required skill (stop), a CLI that is missing or logged out (its owning skill's login flow, when the stage that needs it arrives and the user agrees), and which editor was found.
 4. `state.py init` (default folder `<cwd>/<ProjectName>/`), then `preflight.py --json --out <project>/state/preflight.json` and `state.py skills <project> --preflight` that file. Put the script text in `00_input/script/`.
 5. Reference film: a local file → `media.py sheet` for overview frames and `media.py cuts` for shot lengths, into `00_input/ref_film/`; look at the sheets as thumbnails and write `ref_notes.md` (palette, light, texture; the shot-length numbers). For a long film, measure cuts on a passage (`--start`, `--duration`: the part the user points at, else the first 15 minutes) and say which. A title only → hand the title to the skills that research references.
-6. Gate 0, one card: scope when not stated; run mode; sheet in Feishu or local; what the reference film is for (look and colour / pacing / music mood, multi-select) when one was given. Above the card, state the defaults in two lines so the user can correct them now, and say that a canvas named after the project will be created on their 即梦 account.
+6. Gate 0, one card: scope when not stated; run mode; sheet in Feishu or local; what the reference film is for (look and colour / pacing / music mood, multi-select) when one was given. Above the card, state the defaults in two lines and the rhythm rules in one (`references/rhythm.md` has the line) so the user can correct them now, and say that a canvas named after the project will be created on their 即梦 account.
 
 A reference is used only for what the user chose and at the strength they state: look → the asset skill's colour and look reference; pacing → reference for the director draft and for shot lengths in the edit; music → the score skill, as audible traits.
 
@@ -180,7 +183,7 @@ Run the saved nodes through `job submit`, and take each downloaded image in thro
 
 ### 3b · Director draft — `jy-director-screenplay` (while the images generate)
 
-It needs only the script, so it starts as soon as Gate 1 passes. The draft goes to `02_director/`. Its judgments follow the run mode: asked as that skill asks them, or under 全自动按推荐 taken as recommended and listed for review at Gate 4.
+It needs only the script, so it starts as soon as Gate 1 passes. Hand it the rhythm rules as the user's rules for this project (`references/rhythm.md`), unless the user switched them off. The draft goes to `02_director/`. Its judgments follow the run mode: asked as that skill asks them, or under 全自动按推荐 taken as recommended and listed for review at Gate 4.
 
 ### 4 · Character texture refine — `jy-character-texture-refine`
 
@@ -198,9 +201,9 @@ For every produced character image, the skill inspects it and delivers a texture
 
 ### 6 · Segment prompts — `jy-shortdrama-30s-pipeline-v4`
 
-The director draft is the storyboard, and the script is the source of the exact lines. That skill works one segment at a time: ask it for the draft's segments in order, each within the duration cap and each starting where the one before ended, until the draft in scope is covered. Where a segment ends is its call. It writes one prompt per segment in `03_video/work/`, with its own check run and clean against the script's lines and the mounted references. Tell it the user's settings (sample mode, 480p, 9:16, the cap), what the live model lookup returned for that mode, and which references are mounted for the segment, in what order and under which tags: the scene plate or plates, each present character's refined sheet, the props in play.
+The director draft is the storyboard, and the script is the source of the exact lines. That skill works one segment at a time: ask it for the draft's segments in order, each within the duration cap and each starting where the one before ended, until the draft in scope is covered. Where a segment ends is its call. It writes one prompt per segment in `03_video/work/`, with its own check run and clean against the script's lines and the mounted references. Tell it the user's settings (sample mode, 480p, 9:16, the duration cap, and the shot-length cap with the holds the draft marks: `references/rhythm.md`), what the live model lookup returned for that mode, and which references are mounted for the segment, in what order and under which tags: the scene plate or plates, each present character's refined sheet, the props in play.
 
-Register each segment: `state.py job upsert --id <Scene>_SEG<NN> --kind segment --order <n> --set prompt_file=… --set duration=… --set 'refs=["<asset IDs>"]' --set 'shots=[<first>,<last>]'`. `shots` is the range of the draft's shots the segment covers, numbered through the whole draft in order; record the draft's total once (`state.py set inputs.draft_shots=<N>`). The stage check uses them to prove that no shot was lost or doubled between segments.
+Register each segment: `state.py job upsert --id <Scene>_SEG<NN> --kind segment --order <n> --set prompt_file=… --set duration=… --set 'refs=["<asset IDs>"]' --set 'shots=[<first>,<last>]'`. `shots` is the range of the draft's shots the segment covers, numbered through the whole draft in order; record the draft's total once (`state.py set inputs.draft_shots=<N>`). The stage check uses them to prove that no shot was lost or doubled between segments. A prompt shot that runs over the shot-length cap is recorded as a hold (`--set 'long_shots={"<shot>":"<code>"}'`); the stage check refuses any other.
 
 **Position map (定位帧 + 线稿), decided per segment.** The map is the previous segment's last frame turned into a line drawing that carries only who is where and in what pose. The segment skill gives the instruction for it (it calls it a placement image).
 
@@ -209,7 +212,7 @@ Register each segment: `state.py job upsert --id <Scene>_SEG<NN> --kind segment 
 - A mapped segment waits for the previous sample. Register `<prev>.tail` (kind `posmap_frame`, depends on `<prev>`) and `<prev>.lineart` (kind `posmap_lineart`, depends on `<prev>.tail`), and make the segment depend on `<prev>.lineart`. Its prompt is written now with planned continuity, labelled as planned, and issued again in Stage 7 once the real frame exists.
 - That skill makes a map only with the user's agreement. The Gate 4 table marks the mapped segments, so that approval is the agreement; under 全自动按推荐 the run-mode answer is.
 
-Then prepare Gate 4: save one video node per segment without running it, read its references back, and get the quote. The card shows where the draft is, the segment table (ID, scene, seconds, references, map or not), the quoted total, the re-roll allowance, and the reminder that the platform keeps a sample for at most 7 days.
+Then prepare Gate 4: save one video node per segment without running it, read its references back, and get the quote. The card shows where the draft is, the segment table (ID, scene, seconds, references, map or not, holds over the shot cap), the quoted total, the re-roll allowance, and the reminder that the platform keeps a sample for at most 7 days.
 
 The re-roll question has two options: `自动重抽 1 次`（推荐）— a sample that fails its automatic check, or shows a gross fault on its frame sheet, is generated once more inside the budget — and `不重抽`, where such a sample waits for Gate 5. Save the answer (`state.py set settings.video.rerolls=1` or `0`).
 
@@ -299,6 +302,7 @@ No run mode passes these; save state, say what happened, and wait:
 
 - [ ] Every creative text came from its owning skill, read in full at that stage; nothing rewritten here
 - [ ] Defaults passed as the user's settings; no ratio, resolution or model name inside a prompt
+- [ ] Rhythm rules handed to the director and segment skills as the user's rules, or switched off on the user's word; every shot over the cap a recorded hold, shown at Gate 4
 - [ ] Run mode asked with its full option text; each skill given the user's answer, not an invented one
 - [ ] Every gate asked once, answered by the user, recorded; nothing settled earlier asked again
 - [ ] Every stage left through `stage … done`, every run through `job submit`, every file through `job accept`; no `--force` without the user's word

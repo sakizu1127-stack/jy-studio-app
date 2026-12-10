@@ -82,6 +82,7 @@ def find_skill_roots() -> list[Path]:
     candidates = [
         home / ".agents" / "skills",
         home / ".codex" / "skills",
+        home / ".claude" / "skills",
         home / ".gemini" / "config" / "plugins" / "migrated-settings" / "skills",
         resource_root() / "bundled_skills",
     ]
@@ -270,6 +271,9 @@ def _extract_skill_version(skill_md: Path) -> str:
 
 def cmd_list_skills() -> int:
     bundled_root = (resource_root() / "bundled_skills").resolve()
+    home = Path.home()
+    codex_root = home / ".codex" / "skills"
+    ext_root = home / ".agents" / "skills"
     items = []
     seen = set()
 
@@ -288,6 +292,8 @@ def cmd_list_skills() -> int:
             except Exception:
                 mtime = 0
             version = _extract_skill_version(p)
+        codex_md = codex_root / name / "SKILL.md"
+        in_codex = codex_md.is_file()
         return {
             "name": name,
             "found": p is not None,
@@ -296,16 +302,25 @@ def cmd_list_skills() -> int:
             "mtime": mtime,
             "version": version,
             "is_core": is_core,
+            "in_codex": in_codex,
+            "codex_path": str(codex_md) if in_codex else None,
         }
 
     for name in SKILL_NAMES:
         seen.add(name)
         items.append(build_entry(name, locate_skill(name), True))
 
-    # 额外列出 ~/.agents/skills 下用户自行导入的非内置扩展 Skill
-    ext_root = Path.home() / ".agents" / "skills"
-    if ext_root.is_dir():
-        for child in sorted(ext_root.iterdir(), key=lambda x: x.name.lower()):
+    # 扫描所有本机外部 Skill 目录（.agents / .codex / .claude / migrated），支持改名新版或自定义 Skill 下拉绑定
+    extra_roots = [
+        ext_root,
+        codex_root,
+        home / ".claude" / "skills",
+        home / ".gemini" / "config" / "plugins" / "migrated-settings" / "skills",
+    ]
+    for root in extra_roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir(), key=lambda x: x.name.lower()):
             if not child.is_dir() or child.name.startswith(".") or child.name in seen:
                 continue
             md = child / "SKILL.md"

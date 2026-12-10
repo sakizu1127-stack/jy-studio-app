@@ -1,6 +1,6 @@
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ pub struct AppSettings {
     pub suno_api_key: String,
     pub suno_api_mode: String,
     pub update_manifest_url: String,
+    #[serde(default)]
+    pub stage_skill_overrides: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -54,6 +56,7 @@ impl Default for AppSettings {
             suno_api_key: String::new(),
             suno_api_mode: "suno_proxy".to_string(),
             update_manifest_url: "https://github.com/sakizu1127-stack/jy-studio-app/releases/latest/download/latest.json".to_string(),
+            stage_skill_overrides: HashMap::new(),
         }
     }
 }

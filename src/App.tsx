@@ -44,6 +44,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   suno_api_key: "",
   suno_api_mode: "suno_proxy",
   update_manifest_url: "https://github.com/sakizu1127-stack/jy-studio-app/releases/latest/download/latest.json",
+  stage_skill_overrides: {},
 };
 
 export interface BgTaskInfo {
@@ -72,6 +73,7 @@ export const App: React.FC = () => {
   const [bgTasks, setBgTasks] = useState<Record<string, BgTaskInfo>>({});
   const [dreaminaCredits, setDreaminaCredits] = useState<DreaminaCreditsInfo | null>(null);
   const [creditsLoading, setCreditsLoading] = useState(false);
+  const [skillsVersion, setSkillsVersion] = useState(0);
 
   const refreshDreaminaCredits = useCallback(async (silent = true) => {
     setCreditsLoading(true);
@@ -378,7 +380,9 @@ export const App: React.FC = () => {
               settings={settings}
               watching={watching}
               initialPresetId={aiPresetId}
+              skillsVersion={skillsVersion}
               onRefresh={refreshCurrent}
+              onUpdateSettings={setSettings}
               onJumpSettings={() => setActiveTab("settings")}
               onBgTaskChange={updateBgTask}
               onNotify={pushToast}
@@ -389,6 +393,7 @@ export const App: React.FC = () => {
               settings={settings}
               onUpdateSettings={setSettings}
               onRunDreamina={handleRunDreamina}
+              onSkillsChanged={() => setSkillsVersion((v) => v + 1)}
             />
           </div>
 

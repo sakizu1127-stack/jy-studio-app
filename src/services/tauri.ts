@@ -73,6 +73,8 @@ export interface SkillInfoItem {
   mtime?: number;
   version?: string;
   is_core?: boolean;
+  in_codex?: boolean;
+  codex_path?: string | null;
 }
 
 export interface ImportSkillsResult {
