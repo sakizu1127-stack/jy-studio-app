@@ -70,7 +70,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Apple Silicon (.dmg)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -122,6 +122,7 @@ jobs:
   publish-release:
     name: Publish Dual-Platform Release & latest.json
     needs: [build-windows, build-macos-arm64]
+    if: always() && (needs.build-windows.result == 'success' || needs.build-macos-arm64.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -147,34 +148,39 @@ jobs:
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
           mkdir -p dist-release
-          WIN_FILE="$(find release-artifacts/windows-x64-bundle -name '*-setup.exe' | head -n 1)"
-          MAC_FILE="$(find release-artifacts/macos-arm64-bundle -name '*.dmg' | head -n 1)"
+          WIN_FILE="$(find release-artifacts -path '*/windows-x64-bundle/*-setup.exe' 2>/dev/null | head -n 1 || true)"
+          MAC_FILE="$(find release-artifacts -path '*/macos-arm64-bundle/*.dmg' 2>/dev/null | head -n 1 || true)"
 
           WIN_NAME="JY-Studio_${PKG_VER}_windows-x64-setup.exe"
           MAC_NAME="JY-Studio_${PKG_VER}_macos-aarch64.dmg"
-          cp "${WIN_FILE}" "dist-release/${WIN_NAME}"
-          cp "${MAC_FILE}" "dist-release/${MAC_NAME}"
+          if [[ -n "${WIN_FILE}" && -f "${WIN_FILE}" ]]; then
+            cp "${WIN_FILE}" "dist-release/${WIN_NAME}"
+          fi
+          if [[ -n "${MAC_FILE}" && -f "${MAC_FILE}" ]]; then
+            cp "${MAC_FILE}" "dist-release/${MAC_NAME}"
+          fi
 
           BASE_DL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
           PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           NOTES="${{ github.event.inputs.release_notes || '精鹰短剧工作台双平台版本更新（Windows x64 + macOS M 系列）' }}"
 
-          cat > dist-release/latest.json <<EOF
-          {
-            "version": "${PKG_VER}",
-            "notes": "${NOTES}",
-            "pub_date": "${PUB_DATE}",
-            "url": "${BASE_DL}/${WIN_NAME}",
-            "platforms": {
-              "windows-x86_64": {
-                "url": "${BASE_DL}/${WIN_NAME}"
-              },
-              "darwin-aarch64": {
-                "url": "${BASE_DL}/${MAC_NAME}"
-              }
-            }
-          }
-          EOF
+          export PKG_VER NOTES PUB_DATE BASE_DL WIN_NAME MAC_NAME
+          node -e '
+            const fs = require("fs");
+            const hasWin = fs.existsSync("dist-release/" + process.env.WIN_NAME);
+            const hasMac = fs.existsSync("dist-release/" + process.env.MAC_NAME);
+            const platforms = {};
+            if (hasWin) platforms["windows-x86_64"] = { url: `${process.env.BASE_DL}/${process.env.WIN_NAME}` };
+            if (hasMac) platforms["darwin-aarch64"] = { url: `${process.env.BASE_DL}/${process.env.MAC_NAME}` };
+            const out = {
+              version: process.env.PKG_VER,
+              notes: process.env.NOTES,
+              pub_date: process.env.PUB_DATE,
+              url: hasWin ? `${process.env.BASE_DL}/${process.env.WIN_NAME}` : `${process.env.BASE_DL}/${process.env.MAC_NAME}`,
+              platforms
+            };
+            fs.writeFileSync("dist-release/latest.json", JSON.stringify(out, null, 2));
+          '
           cat dist-release/latest.json
 
       - name: Create or update GitHub Release
@@ -189,7 +195,5 @@ jobs:
             - **Mac Apple Silicon（M1/M2/M3/M4）安装包**：`JY-Studio_${{ steps.meta.outputs.version }}_macos-aarch64.dmg`
             - **双平台统一在线更新清单**：`https://github.com/${{ github.repository }}/releases/latest/download/latest.json`
           files: |
-            dist-release/*.exe
-            dist-release/*.dmg
-            dist-release/latest.json
+            dist-release/*
           generate_release_notes: true
